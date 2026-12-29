@@ -17,6 +17,7 @@ class CMapGen : public CServerComponent
 	static void ConCleanup(IConsole::IResult *pResult, void *pUserData);
 
 	bool GetSpoolDirectory(char *pBuf, unsigned BufSize) const;
+	bool GetMapsDirectory(char *pBuf, unsigned BufSize) const;
 	bool WriteAtomic(const char *pSpool, const char *pName, const std::string &Data) const;
 	void WriteState();
 

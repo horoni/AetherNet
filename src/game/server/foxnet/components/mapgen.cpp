@@ -94,12 +94,16 @@ void CMapGen::OnConsoleInit()
 
 void CMapGen::OnInit()
 {
+	if(!g_Config.m_SvMapGen)
+		return;
 	m_StateDirty = true;
 	WriteState();
 }
 
 void CMapGen::OnTick()
 {
+	if(!g_Config.m_SvMapGen)
+		return;
 	const int Heartbeat = Server()->TickSpeed() * 5;
 	if(!m_StateDirty && (Heartbeat <= 0 || Server()->Tick() % Heartbeat != 0))
 		return;
@@ -108,11 +112,15 @@ void CMapGen::OnTick()
 
 void CMapGen::OnMapLoad(size_t MapIdx)
 {
+	if(!g_Config.m_SvMapGen)
+		return;
 	WriteState();
 }
 
 void CMapGen::OnMapUnload(size_t MapIdx)
 {
+	if(!g_Config.m_SvMapGen)
+		return;
 	// OnMapUnload runs before the slot is cleared. Write the new state on the next
 	// tick, once the unloaded map is actually gone.
 	m_StateDirty = true;
@@ -131,6 +139,24 @@ bool CMapGen::GetSpoolDirectory(char *pBuf, unsigned BufSize) const
 	{
 		log_error("mapgen", "Failed to create spool directory '%s'", pBuf);
 		return false;
+	}
+	return true;
+}
+
+bool CMapGen::GetMapsDirectory(char *pBuf, unsigned BufSize) const
+{
+	GameServer()->Storage()->GetCompletePath(IStorage::TYPE_SAVE, "maps", pBuf, BufSize);
+	if(fs_is_relative_path(pBuf))
+	{
+		char aCwd[IO_MAX_PATH_LENGTH];
+		if(!fs_getcwd(aCwd, sizeof(aCwd)))
+		{
+			log_error("mapgen", "Failed to resolve current working directory for maps directory");
+			return false;
+		}
+		char aFull[IO_MAX_PATH_LENGTH];
+		str_format(aFull, sizeof(aFull), "%s/%s", aCwd, pBuf[0] ? pBuf : ".");
+		str_copy(pBuf, aFull, BufSize);
 	}
 	return true;
 }
@@ -174,6 +200,8 @@ bool CMapGen::WriteAtomic(const char *pSpool, const char *pName, const std::stri
 
 void CMapGen::WriteState()
 {
+	if(!g_Config.m_SvMapGen)
+		return;
 	m_StateDirty = false;
 
 	char aSpool[IO_MAX_PATH_LENGTH];
@@ -181,17 +209,8 @@ void CMapGen::WriteState()
 		return;
 
 	char aMapsDir[IO_MAX_PATH_LENGTH];
-	GameServer()->Storage()->GetCompletePath(IStorage::TYPE_SAVE, "maps", aMapsDir, sizeof(aMapsDir));
-	if(fs_is_relative_path(aMapsDir))
-	{
-		char aCwd[IO_MAX_PATH_LENGTH];
-		if(fs_getcwd(aCwd, sizeof(aCwd)))
-		{
-			char aFull[IO_MAX_PATH_LENGTH];
-			str_format(aFull, sizeof(aFull), "%s/%s", aCwd, aMapsDir[0] ? aMapsDir : ".");
-			str_copy(aMapsDir, aFull, sizeof(aMapsDir));
-		}
-	}
+	if(!GetMapsDirectory(aMapsDir, sizeof(aMapsDir)))
+		return;
 
 	CJsonStringWriter Writer;
 	Writer.BeginObject();
@@ -200,7 +219,7 @@ void CMapGen::WriteState()
 	Writer.WriteAttribute("pid");
 	Writer.WriteIntValue(process_id());
 	Writer.WriteAttribute("updated_at");
-	Writer.WriteIntValue((int)time(nullptr));
+	Writer.WriteInt64Value((int64_t)time(nullptr));
 	Writer.WriteAttribute("server_tick");
 	Writer.WriteIntValue(Server()->Tick());
 	Writer.WriteAttribute("maps_dir");
@@ -264,22 +283,13 @@ bool CMapGen::Request(const char *pGenConfig, const char *pMapConfig)
 	}
 
 	char aMapsDir[IO_MAX_PATH_LENGTH];
-	GameServer()->Storage()->GetCompletePath(IStorage::TYPE_SAVE, "maps", aMapsDir, sizeof(aMapsDir));
-	if(fs_is_relative_path(aMapsDir))
-	{
-		char aCwd[IO_MAX_PATH_LENGTH];
-		if(fs_getcwd(aCwd, sizeof(aCwd)))
-		{
-			char aFull[IO_MAX_PATH_LENGTH];
-			str_format(aFull, sizeof(aFull), "%s/%s", aCwd, aMapsDir[0] ? aMapsDir : ".");
-			str_copy(aMapsDir, aFull, sizeof(aMapsDir));
-		}
-	}
+	if(!GetMapsDirectory(aMapsDir, sizeof(aMapsDir)))
+		return false;
 
 	uint64_t Random = 0;
 	secure_random_fill(&Random, sizeof(Random));
 	char aId[64];
-	str_format(aId, sizeof(aId), "req-%llu-%016" PRIx64, (unsigned long long)time(nullptr), Random);
+	str_format(aId, sizeof(aId), "req-%lld-%016" PRIx64, (long long)time(nullptr), Random);
 	char aFileName[128];
 	str_format(aFileName, sizeof(aFileName), "request-%s.json", aId);
 
@@ -294,7 +304,7 @@ bool CMapGen::Request(const char *pGenConfig, const char *pMapConfig)
 	Writer.WriteAttribute("map_config");
 	Writer.WriteStrValue(pMapConfig);
 	Writer.WriteAttribute("requested_at");
-	Writer.WriteIntValue((int)time(nullptr));
+	Writer.WriteInt64Value((int64_t)time(nullptr));
 	Writer.WriteAttribute("maps_dir");
 	Writer.WriteStrValue(aMapsDir);
 	Writer.EndObject();
