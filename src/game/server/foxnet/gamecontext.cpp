@@ -182,6 +182,7 @@ void CGameContext::OnFoxNetConsoleInit()
 							    &m_AccountManager,
 							    &m_Shop,
 							    &m_Quests,
+							    &m_MapGen,
 						    });
 
 	for(auto &pComponent : m_vpComponents)

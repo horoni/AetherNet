@@ -5,6 +5,7 @@
 
 #include "eventhandler.h"
 #include "foxnet/components/accounts/accounts.h"
+#include "foxnet/components/mapgen.h"
 #include "foxnet/components/scripting/scripting.h"
 #include "foxnet/components/powerup.h"
 #include "foxnet/components/quests.h"
@@ -872,6 +873,7 @@ public:
 	CPowerUps m_PowerUps;
 	CZoneManager m_ZoneManager;
 	CQuests m_Quests;
+	CMapGen m_MapGen;
 
 	int GetMapIndexByType(EMapType MapType) const;
 	int GetMapIndexByMapName(const char *pMapName) const;

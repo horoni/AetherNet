@@ -3202,6 +3202,8 @@ if(SERVER)
     foxnet/components/accounts/accounts.h
     foxnet/components/accounts/accountworker.cpp
     foxnet/components/accounts/accountworker.h
+    foxnet/components/mapgen.cpp
+    foxnet/components/mapgen.h
     foxnet/components/powerup.cpp
     foxnet/components/powerup.h
     foxnet/components/quests.cpp

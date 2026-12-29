@@ -169,6 +169,12 @@ MACRO_CONFIG_INT(SvMultimap, sv_multimaps, 0, 0, 1, CFGFLAG_SERVER, "Whether to 
 MACRO_CONFIG_INT(SvMultimapAllowInteraction, sv_multimap_allow_interaction, 0, 0, 1, CFGFLAG_SERVER, "Allow entities from different maps to interact with each other")
 MACRO_CONFIG_INT(SvMultimapShowOthers, sv_multimap_show_others, 0, 0, 1, CFGFLAG_SERVER, "Allow players to see entities from different maps")
 
+// Random gores map generation
+MACRO_CONFIG_INT(SvMapGen, sv_mapgen, 0, 0, 1, CFGFLAG_SERVER, "Enable queuing random gores map generation requests for the external mapgen daemon")
+MACRO_CONFIG_STR(SvMapGenSpool, sv_mapgen_spool, 64, "mapgen", CFGFLAG_SERVER, "Folder in the server save directory used for mapgen request and state files")
+MACRO_CONFIG_STR(SvMapGenGenConfigs, sv_mapgen_gen_configs, 256, "1tilerz,easy,hard,insane,main,maze,maze2", CFGFLAG_SERVER, "Comma-separated gores-mapgen generation config names accepted in requests")
+MACRO_CONFIG_STR(SvMapGenMapConfigs, sv_mapgen_map_configs, 256, "climb,downhill,hor_line,large_spiral,small_s_tight", CFGFLAG_SERVER, "Comma-separated gores-mapgen layout config names accepted in requests")
+
 // Ban Syncing
 MACRO_CONFIG_INT(SvBanSyncing, sv_ban_syncing, 0, 0, 1, CFGFLAG_SERVER, "Whether to Sync bans every fs_ban_syncing_delay mins across servers")
 MACRO_CONFIG_INT(SvBanSyncingDelay, sv_ban_syncing_delay, 15, 1, 500, CFGFLAG_SERVER, "How long the server waits between syncs")
