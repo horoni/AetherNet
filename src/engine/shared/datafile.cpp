@@ -20,6 +20,7 @@
 #include <zlib.h>
 
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <unordered_set>
 
@@ -1150,6 +1151,12 @@ int CDataFileWriter::GetTypeFromIndex(int Index) const
 
 int CDataFileWriter::GetExtendedItemTypeIndex(int Type, const CUuid *pUuid)
 {
+	if((Type == -1 && pUuid == nullptr) || (Type != -1 && Type < OFFSET_UUID))
+	{
+		log_error("datafile", "invalid extended item type. type=%d", Type);
+		return -1;
+	}
+
 	int Index = 0;
 	if(Type == -1)
 	{
@@ -1175,81 +1182,143 @@ int CDataFileWriter::GetExtendedItemTypeIndex(int Type, const CUuid *pUuid)
 		}
 	}
 
+	// Extended item types use internal IDs 0x8001..0xFFFE.
+	if(Index >= ITEMTYPE_EX - OFFSET_UUID_TYPE - 1)
+	{
+		log_error("datafile", "too many extended item types");
+		return -1;
+	}
+
 	// Type not found, add it.
 	const CUuid Uuid = Type == -1 ? *pUuid : g_UuidManager.GetUuid(Type);
 	CExtendedItemType ExtendedType;
 	ExtendedType.m_Type = Type;
 	ExtendedType.m_Uuid = Uuid;
-	m_vExtendedItemTypes.emplace_back(ExtendedType);
+	try
+	{
+		m_vExtendedItemTypes.emplace_back(ExtendedType);
+	}
+	catch(const std::exception &Exception)
+	{
+		log_error("datafile", "failed to add extended item type: %s", Exception.what());
+		return -1;
+	}
 
 	const CItemEx ItemEx = CItemEx::FromUuid(Uuid);
-	AddItem(ITEMTYPE_EX, GetTypeFromIndex(Index), sizeof(ItemEx), &ItemEx);
+	if(AddItemInternal(ITEMTYPE_EX, GetTypeFromIndex(Index), sizeof(ItemEx), &ItemEx) < 0)
+	{
+		m_vExtendedItemTypes.pop_back();
+		return -1;
+	}
 	return Index;
+}
+
+int CDataFileWriter::AddItemInternal(int Type, int Id, size_t Size, const void *pData)
+{
+	if(m_RawItems || Type < 0 || Type > MAX_ITEM_TYPE || Id < 0 || Id > MAX_ITEM_ID ||
+		(Size > 0 && pData == nullptr) || Size > (size_t)std::numeric_limits<int>::max() ||
+		Size % sizeof(int) != 0 || m_vItems.size() >= (size_t)std::numeric_limits<int>::max())
+	{
+		log_error("datafile", "invalid item. type=%d id=%d size=%" PRIzu, Type, Id, Size);
+		return -1;
+	}
+
+	const int NumItems = m_vItems.size();
+	void *pCopy = nullptr;
+	if(Size > 0)
+	{
+		pCopy = malloc(Size);
+		if(pCopy == nullptr)
+		{
+			log_error("datafile", "out of memory. could not allocate item. size=%" PRIzu, Size);
+			return -1;
+		}
+		mem_copy(pCopy, pData, Size);
+	}
+
+	bool ItemAdded = false;
+	try
+	{
+		m_vItems.emplace_back();
+		ItemAdded = true;
+		CItemInfo &Info = m_vItems.back();
+		Info.m_Type = Type;
+		Info.m_Id = Id;
+		Info.m_Size = Size;
+		Info.m_pData = pCopy;
+
+		// link
+		auto [It, Inserted] = m_ItemTypes.try_emplace(Type);
+		CItemTypeInfo &ItemType = It->second;
+		Info.m_Prev = ItemType.m_Last;
+		Info.m_Next = -1;
+
+		if(ItemType.m_Last != -1)
+		{
+			m_vItems[ItemType.m_Last].m_Next = NumItems;
+		}
+		ItemType.m_Last = NumItems;
+
+		if(ItemType.m_First == -1)
+		{
+			ItemType.m_First = NumItems;
+		}
+
+		ItemType.m_Num++;
+		return NumItems;
+	}
+	catch(const std::exception &Exception)
+	{
+		if(ItemAdded)
+			m_vItems.pop_back();
+		free(pCopy);
+		log_error("datafile", "failed to add item: %s", Exception.what());
+		return -1;
+	}
 }
 
 int CDataFileWriter::AddItem(int Type, int Id, size_t Size, const void *pData, const CUuid *pUuid)
 {
-	dbg_assert(!m_RawItems, "Cannot mix raw and regular items");
-	dbg_assert((Type >= 0 && Type <= MAX_ITEM_TYPE) || Type >= OFFSET_UUID || (Type == -1 && pUuid != nullptr), "Invalid Type: %d", Type);
-	dbg_assert(Id >= 0 && Id <= MAX_ITEM_ID, "Invalid Id: %d", Id);
-	dbg_assert(Size == 0 || pData != nullptr, "Data missing"); // Items without data are allowed
-	dbg_assert(Size <= (size_t)std::numeric_limits<int>::max(), "Data too large");
-	dbg_assert(Size % sizeof(int) == 0, "Invalid data boundary");
-	dbg_assert(m_vItems.size() < (size_t)std::numeric_limits<int>::max(), "Too many items");
+	if(m_RawItems)
+	{
+		log_error("datafile", "cannot mix raw and regular items");
+		return -1;
+	}
+	if(!((Type >= 0 && Type <= MAX_ITEM_TYPE) || Type >= OFFSET_UUID || (Type == -1 && pUuid != nullptr)))
+	{
+		log_error("datafile", "invalid item type. type=%d", Type);
+		return -1;
+	}
+	if(Id < 0 || Id > MAX_ITEM_ID)
+	{
+		log_error("datafile", "invalid item id. id=%d", Id);
+		return -1;
+	}
+	if((Size > 0 && pData == nullptr) || Size > (size_t)std::numeric_limits<int>::max() || Size % sizeof(int) != 0 ||
+		m_vItems.size() >= (size_t)std::numeric_limits<int>::max())
+	{
+		log_error("datafile", "invalid item data. size=%" PRIzu, Size);
+		return -1;
+	}
 
 	if(Type == -1 || Type >= OFFSET_UUID)
 	{
-		Type = GetTypeFromIndex(GetExtendedItemTypeIndex(Type, pUuid));
+		const int Index = GetExtendedItemTypeIndex(Type, pUuid);
+		if(Index < 0)
+			return -1;
+		Type = GetTypeFromIndex(Index);
 	}
 
-	const int NumItems = m_vItems.size();
-	m_vItems.emplace_back();
-	CItemInfo &Info = m_vItems.back();
-	Info.m_Type = Type;
-	Info.m_Id = Id;
-	Info.m_Size = Size;
-
-	// copy data
-	if(Size > 0)
-	{
-		Info.m_pData = malloc(Size);
-		mem_copy(Info.m_pData, pData, Size);
-	}
-	else
-	{
-		Info.m_pData = nullptr;
-	}
-
-	// link
-	CItemTypeInfo &ItemType = m_ItemTypes[Type];
-	Info.m_Prev = ItemType.m_Last;
-	Info.m_Next = -1;
-
-	if(ItemType.m_Last != -1)
-	{
-		m_vItems[ItemType.m_Last].m_Next = NumItems;
-	}
-	ItemType.m_Last = NumItems;
-
-	if(ItemType.m_First == -1)
-	{
-		ItemType.m_First = NumItems;
-	}
-
-	ItemType.m_Num++;
-	return NumItems;
+	return AddItemInternal(Type, Id, Size, pData);
 }
 
 int CDataFileWriter::AddRawItem(int Type, int Id, size_t Size, const void *pData)
 {
-	dbg_assert(m_ItemTypes.empty(), "Cannot mix raw and regular items");
-	dbg_assert(Type >= 0 && Type <= MAX_ITEM_TYPE, "Invalid Type: %d", Type);
-	dbg_assert(Id >= 0 && Id <= MAX_ITEM_ID, "Invalid Id: %d", Id);
-	dbg_assert(Size == 0 || pData != nullptr, "Data missing"); // Items without data are allowed
-	dbg_assert(Size <= (size_t)std::numeric_limits<int>::max(), "Data too large");
-	dbg_assert(Size % sizeof(int) == 0, "Invalid data boundary");
-	dbg_assert(m_vItems.size() < (size_t)std::numeric_limits<int>::max(), "Too many items");
-
+	if(!m_RawItems && (!m_vItems.empty() || !m_ItemTypes.empty()))
+	{
+		log_error("datafile", "cannot mix raw and regular items");
+		return -1;
+	}
 	if(Type < 0 || Type > MAX_ITEM_TYPE || Id < 0 || Id > MAX_ITEM_ID ||
 		Size > (size_t)std::numeric_limits<int>::max() || Size % sizeof(int) != 0 ||
 		m_vItems.size() >= (size_t)std::numeric_limits<int>::max() || (Size > 0 && pData == nullptr))
@@ -1272,7 +1341,6 @@ int CDataFileWriter::AddRawItem(int Type, int Id, size_t Size, const void *pData
 
 	try
 	{
-		m_RawItems = true;
 		const int NumItems = m_vItems.size();
 		m_vItems.emplace_back();
 		CItemInfo &Info = m_vItems.back();
@@ -1282,23 +1350,22 @@ int CDataFileWriter::AddRawItem(int Type, int Id, size_t Size, const void *pData
 		Info.m_Next = -1;
 		Info.m_Prev = -1;
 		Info.m_pData = pCopy;
+		m_RawItems = true;
 		return NumItems;
 	}
-	catch(...)
+	catch(const std::exception &Exception)
 	{
 		free(pCopy);
-		throw;
+		log_error("datafile", "failed to add raw item: %s", Exception.what());
+		return -1;
 	}
 }
 
 int CDataFileWriter::AddData(size_t Size, const void *pData, ECompressionLevel CompressionLevel)
 {
-	dbg_assert(Size > 0 && pData != nullptr, "Data missing");
-	dbg_assert(Size <= (size_t)std::numeric_limits<int>::max(), "Data too large");
-	dbg_assert(m_vDatas.size() < (size_t)std::numeric_limits<int>::max(), "Too many data");
-
 	if(Size == 0 || pData == nullptr || Size > (size_t)std::numeric_limits<int>::max() ||
-		m_vDatas.size() >= (size_t)std::numeric_limits<int>::max())
+		m_vDatas.size() >= (size_t)std::numeric_limits<int>::max() ||
+		(CompressionLevel != COMPRESSION_DEFAULT && CompressionLevel != COMPRESSION_BEST))
 	{
 		log_error("datafile", "invalid data block. size=%" PRIzu, Size);
 		return -1;
@@ -1323,22 +1390,30 @@ int CDataFileWriter::AddData(size_t Size, const void *pData, ECompressionLevel C
 		m_vDatas.emplace_back(Info);
 		return m_vDatas.size() - 1;
 	}
-	catch(...)
+	catch(const std::exception &Exception)
 	{
 		free(pCopy);
-		throw;
+		log_error("datafile", "failed to add data block: %s", Exception.what());
+		return -1;
 	}
 }
 
 int CDataFileWriter::AddDataSwapped(size_t Size, const void *pData)
 {
-	dbg_assert(Size > 0 && pData != nullptr, "Data missing");
-	dbg_assert(Size <= (size_t)std::numeric_limits<int>::max(), "Data too large");
-	dbg_assert(m_vDatas.size() < (size_t)std::numeric_limits<int>::max(), "Too many data");
-	dbg_assert(Size % sizeof(int) == 0, "Invalid data boundary");
+	if(Size == 0 || pData == nullptr || Size > (size_t)std::numeric_limits<int>::max() ||
+		m_vDatas.size() >= (size_t)std::numeric_limits<int>::max() || Size % sizeof(int) != 0)
+	{
+		log_error("datafile", "invalid swapped data block. size=%" PRIzu, Size);
+		return -1;
+	}
 
 #if defined(CONF_ARCH_ENDIAN_BIG)
 	void *pSwapped = malloc(Size); // temporary buffer that we use during compression
+	if(pSwapped == nullptr)
+	{
+		log_error("datafile", "out of memory. could not allocate swapped data block. size=%" PRIzu, Size);
+		return -1;
+	}
 	mem_copy(pSwapped, pData, Size);
 	swap_endian(pSwapped, sizeof(int), Size / sizeof(int));
 	int Index = AddData(Size, pSwapped);
@@ -1351,7 +1426,11 @@ int CDataFileWriter::AddDataSwapped(size_t Size, const void *pData)
 
 int CDataFileWriter::AddDataString(const char *pStr)
 {
-	dbg_assert(pStr != nullptr, "Data missing");
+	if(pStr == nullptr)
+	{
+		log_error("datafile", "invalid empty string data");
+		return -1;
+	}
 
 	if(pStr[0] == '\0')
 	{
@@ -1360,16 +1439,19 @@ int CDataFileWriter::AddDataString(const char *pStr)
 	return AddData(str_length(pStr) + 1, pStr);
 }
 
-static int CompressionLevelToZlib(CDataFileWriter::ECompressionLevel CompressionLevel)
+static bool CompressionLevelToZlib(CDataFileWriter::ECompressionLevel CompressionLevel, int &Out)
 {
 	switch(CompressionLevel)
 	{
 	case CDataFileWriter::COMPRESSION_DEFAULT:
-		return Z_DEFAULT_COMPRESSION;
+		Out = Z_DEFAULT_COMPRESSION;
+		return true;
 	case CDataFileWriter::COMPRESSION_BEST:
-		return Z_BEST_COMPRESSION;
+		Out = Z_BEST_COMPRESSION;
+		return true;
 	default:
-		dbg_assert_failed("Invalid CompressionLevel: %d", static_cast<int>(CompressionLevel));
+		log_error("datafile", "invalid compression level: %d", static_cast<int>(CompressionLevel));
+		return false;
 	}
 }
 
@@ -1408,22 +1490,58 @@ public:
 
 bool CDataFileWriter::FinishInternal(CDatafileWriterOutput &Output)
 {
+	if(m_RawItems && !m_ItemTypes.empty())
+	{
+		log_error("datafile", "invalid mixed raw and regular item state");
+		return false;
+	}
+	if(m_vItems.size() > (size_t)std::numeric_limits<int>::max() ||
+		m_vDatas.size() > (size_t)std::numeric_limits<int>::max())
+	{
+		log_error("datafile", "too many items or data blocks");
+		return false;
+	}
+
 	// Compress data. This takes the majority of the time when saving a datafile,
 	// so it's delayed until the end so it can be off-loaded to another thread.
 	for(CDataInfo &DataInfo : m_vDatas)
 	{
-		unsigned long CompressedSize = compressBound(DataInfo.m_UncompressedSize);
-		DataInfo.m_pCompressedData = malloc(CompressedSize);
-		if(DataInfo.m_pCompressedData == nullptr)
+		if(DataInfo.m_pCompressedData != nullptr)
+			continue;
+		if(DataInfo.m_pUncompressedData == nullptr || DataInfo.m_UncompressedSize <= 0)
+		{
+			log_error("datafile", "invalid uncompressed data block state");
+			return false;
+		}
+		int Level;
+		if(!CompressionLevelToZlib(DataInfo.m_CompressionLevel, Level))
+			return false;
+		unsigned long CompressedSize = compressBound((uLong)DataInfo.m_UncompressedSize);
+		if(CompressedSize == 0 || CompressedSize > (unsigned long)std::numeric_limits<int>::max())
+		{
+			log_error("datafile", "compressed data size overflow. size=%lu", CompressedSize);
+			return false;
+		}
+		void *pCompressed = malloc(CompressedSize);
+		if(pCompressed == nullptr)
 		{
 			log_error("datafile", "out of memory. could not allocate compressed data. size=%lu", CompressedSize);
 			return false;
 		}
-		const int Result = compress2(static_cast<Bytef *>(DataInfo.m_pCompressedData), &CompressedSize, static_cast<Bytef *>(DataInfo.m_pUncompressedData), DataInfo.m_UncompressedSize, CompressionLevelToZlib(DataInfo.m_CompressionLevel));
-		DataInfo.m_CompressedSize = CompressedSize;
+		unsigned long OutSize = CompressedSize;
+		const int Result = compress2(static_cast<Bytef *>(pCompressed), &OutSize,
+			static_cast<Bytef *>(DataInfo.m_pUncompressedData),
+			(uLong)DataInfo.m_UncompressedSize, Level);
+		if(Result != Z_OK || OutSize == 0 || OutSize > (unsigned long)std::numeric_limits<int>::max())
+		{
+			log_error("datafile", "zlib compression failed with error %d", Result);
+			free(pCompressed);
+			return false;
+		}
+		DataInfo.m_pCompressedData = pCompressed;
+		DataInfo.m_CompressedSize = (int)OutSize;
 		free(DataInfo.m_pUncompressedData);
 		DataInfo.m_pUncompressedData = nullptr;
-		dbg_assert(Result == Z_OK, "datafile zlib compression failed with error %d", Result);
 	}
 
 	class CTypeEntry
@@ -1436,15 +1554,40 @@ bool CDataFileWriter::FinishInternal(CDatafileWriterOutput &Output)
 	std::vector<CTypeEntry> vTypes;
 	std::vector<int> vOrder;
 
+	auto ValidateItem = [](const CItemInfo &Item) {
+		return Item.m_Type >= 0 && Item.m_Type <= MAX_ITEM_TYPE &&
+		       Item.m_Id >= 0 && Item.m_Id <= MAX_ITEM_ID &&
+		       Item.m_Size >= 0 && Item.m_Size <= std::numeric_limits<int>::max() &&
+		       Item.m_Size % sizeof(int) == 0 &&
+		       (Item.m_Size == 0 || Item.m_pData != nullptr);
+	};
+
 	if(m_RawItems)
 	{
 		// Raw items are emitted in insertion order. Valid datafiles group all
 		// items of a type together, so derive the type entries from runs.
 		for(size_t i = 0; i < m_vItems.size();)
 		{
+			if(!ValidateItem(m_vItems[i]))
+			{
+				log_error("datafile", "invalid raw item in writer state");
+				return false;
+			}
 			size_t j = i + 1;
 			while(j < m_vItems.size() && m_vItems[j].m_Type == m_vItems[i].m_Type)
+			{
+				if(!ValidateItem(m_vItems[j]))
+				{
+					log_error("datafile", "invalid raw item in writer state");
+					return false;
+				}
 				j++;
+			}
+			if(i > (size_t)std::numeric_limits<int>::max() || j - i > (size_t)std::numeric_limits<int>::max())
+			{
+				log_error("datafile", "raw item count overflow");
+				return false;
+			}
 			vTypes.push_back({m_vItems[i].m_Type, (int)i, (int)(j - i)});
 			for(size_t k = i; k < j; k++)
 				vOrder.push_back((int)k);
@@ -1456,14 +1599,51 @@ bool CDataFileWriter::FinishInternal(CDatafileWriterOutput &Output)
 		int ItemCount = 0;
 		for(const auto &[Type, ItemType] : m_ItemTypes)
 		{
-			dbg_assert(ItemType.m_Num > 0, "Invalid ItemType.m_Num: %d", ItemType.m_Num);
+			if(Type > MAX_ITEM_TYPE || ItemType.m_Num <= 0 ||
+				ItemType.m_First < 0 || (size_t)ItemType.m_First >= m_vItems.size() ||
+				ItemType.m_Last < 0 || (size_t)ItemType.m_Last >= m_vItems.size() ||
+				ItemCount > std::numeric_limits<int>::max() - ItemType.m_Num)
+			{
+				log_error("datafile", "invalid item type state. type=%u", (unsigned)Type);
+				return false;
+			}
 			vTypes.push_back({Type, ItemCount, ItemType.m_Num});
+			int Count = 0;
 			for(int ItemIndex = ItemType.m_First; ItemIndex != -1; ItemIndex = m_vItems[ItemIndex].m_Next)
+			{
+				if(ItemIndex < 0 || (size_t)ItemIndex >= m_vItems.size() || Count >= ItemType.m_Num)
+				{
+					log_error("datafile", "invalid item list. type=%u", (unsigned)Type);
+					return false;
+				}
+				const CItemInfo &Item = m_vItems[ItemIndex];
+				if(!ValidateItem(Item) || Item.m_Type != Type)
+				{
+					log_error("datafile", "invalid item in list. type=%u", (unsigned)Type);
+					return false;
+				}
 				vOrder.push_back(ItemIndex);
+				Count++;
+			}
+			if(Count != ItemType.m_Num)
+			{
+				log_error("datafile", "item list count mismatch. type=%u count=%d expected=%d", (unsigned)Type, Count, ItemType.m_Num);
+				return false;
+			}
 			ItemCount += ItemType.m_Num;
 		}
+		if(ItemCount != (int)m_vItems.size())
+		{
+			log_error("datafile", "total item count mismatch. count=%d expected=%" PRIzu, ItemCount, m_vItems.size());
+			return false;
+		}
 	}
-	dbg_assert(vOrder.size() == m_vItems.size(), "Item order count mismatch");
+	if(vOrder.size() != m_vItems.size() ||
+		vTypes.size() > (size_t)std::numeric_limits<int>::max())
+	{
+		log_error("datafile", "item order count mismatch");
+		return false;
+	}
 
 	// Calculate total size of items
 	int64_t ItemSize = 0;
@@ -1471,24 +1651,43 @@ bool CDataFileWriter::FinishInternal(CDatafileWriterOutput &Output)
 	{
 		ItemSize += ItemInfo.m_Size;
 		ItemSize += sizeof(CDatafileItem);
+		if(ItemSize > (int64_t)std::numeric_limits<int>::max())
+		{
+			log_error("datafile", "item data size overflow");
+			return false;
+		}
 	}
 
 	// Calculate total size of data
 	int64_t DataSize = 0;
 	for(const CDataInfo &DataInfo : m_vDatas)
 	{
+		if(DataInfo.m_CompressedSize <= 0 || DataInfo.m_pCompressedData == nullptr)
+		{
+			log_error("datafile", "invalid compressed data block state");
+			return false;
+		}
 		DataSize += DataInfo.m_CompressedSize;
+		if(DataSize > (int64_t)std::numeric_limits<int>::max())
+		{
+			log_error("datafile", "compressed data size overflow");
+			return false;
+		}
 	}
 
 	// Calculate complete file size
-	const int64_t TypesSize = vTypes.size() * sizeof(CDatafileItemType);
+	const int64_t TypesSize = (int64_t)vTypes.size() * (int64_t)sizeof(CDatafileItemType);
 	const int64_t HeaderSize = sizeof(CDatafileHeader);
-	const int64_t OffsetSize = (m_vItems.size() + m_vDatas.size() * 2) * sizeof(int); // ItemOffsets, DataOffsets, DataUncompressedSizes
+	const int64_t OffsetCount = (int64_t)m_vItems.size() + (int64_t)m_vDatas.size() * 2;
+	const int64_t OffsetSize = OffsetCount * (int64_t)sizeof(int); // ItemOffsets, DataOffsets, DataUncompressedSizes
 	const int64_t SwapSize = HeaderSize + TypesSize + OffsetSize + ItemSize;
 	const int64_t FileSize = SwapSize + DataSize;
 
-	// This also ensures that SwapSize, ItemSize and DataSize are valid.
-	dbg_assert(FileSize <= (int64_t)std::numeric_limits<int>::max(), "File size too large");
+	if(FileSize > (int64_t)std::numeric_limits<int>::max())
+	{
+		log_error("datafile", "file size too large. size=%" PRId64, FileSize);
+		return false;
+	}
 
 	// Construct and write header
 	{
@@ -1498,13 +1697,13 @@ bool CDataFileWriter::FinishInternal(CDatafileWriterOutput &Output)
 		Header.m_aId[2] = 'T';
 		Header.m_aId[3] = 'A';
 		Header.m_Version = 4;
-		Header.m_Size = FileSize - Header.SizeOffset();
-		Header.m_Swaplen = SwapSize - Header.SizeOffset();
-		Header.m_NumItemTypes = vTypes.size();
-		Header.m_NumItems = m_vItems.size();
-		Header.m_NumRawData = m_vDatas.size();
-		Header.m_ItemSize = ItemSize;
-		Header.m_DataSize = DataSize;
+		Header.m_Size = (int)(FileSize - Header.SizeOffset());
+		Header.m_Swaplen = (int)(SwapSize - Header.SizeOffset());
+		Header.m_NumItemTypes = (int)vTypes.size();
+		Header.m_NumItems = (int)m_vItems.size();
+		Header.m_NumRawData = (int)m_vDatas.size();
+		Header.m_ItemSize = (int)ItemSize;
+		Header.m_DataSize = (int)DataSize;
 
 		SwapEndianInPlace(&Header);
 		Output.Write(&Header, sizeof(Header));
@@ -1578,7 +1777,11 @@ bool CDataFileWriter::FinishInternal(CDatafileWriterOutput &Output)
 
 void CDataFileWriter::Finish()
 {
-	dbg_assert((bool)m_File, "File not open");
+	if(m_File == nullptr)
+	{
+		log_error("datafile", "file not open");
+		return;
+	}
 
 	CDatafileWriterFileOutput Output(m_File);
 	if(!FinishInternal(Output))
@@ -1590,8 +1793,16 @@ void CDataFileWriter::Finish()
 
 void *CDataFileWriter::FinishToMemory(size_t *pSize)
 {
-	dbg_assert(m_File == nullptr, "File already open");
-	dbg_assert(pSize != nullptr, "Size pointer missing");
+	if(m_File != nullptr)
+	{
+		log_error("datafile", "file already open");
+		return nullptr;
+	}
+	if(pSize == nullptr)
+	{
+		log_error("datafile", "size pointer missing");
+		return nullptr;
+	}
 	*pSize = 0;
 
 	try
@@ -1618,6 +1829,11 @@ void *CDataFileWriter::FinishToMemory(size_t *pSize)
 	catch(const std::exception &Exception)
 	{
 		log_error("datafile", "failed to finish datafile: %s", Exception.what());
+		return nullptr;
+	}
+	catch(...)
+	{
+		log_error("datafile", "failed to finish datafile: unknown exception");
 		return nullptr;
 	}
 }

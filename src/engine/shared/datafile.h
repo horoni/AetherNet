@@ -130,6 +130,7 @@ private:
 
 	int GetTypeFromIndex(int Index) const;
 	int GetExtendedItemTypeIndex(int Type, const CUuid *pUuid);
+	int AddItemInternal(int Type, int Id, size_t Size, const void *pData);
 	[[nodiscard]] bool FinishInternal(class CDatafileWriterOutput &Output);
 
 public:

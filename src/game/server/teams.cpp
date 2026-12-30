@@ -886,7 +886,7 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 		GameServer()->SendChat(-1, TEAM_ALL, aBuf, -1., CGameContext::FLAG_SIX);
 
 	float Diff = absolute(Time - pData->m_BestTime.value_or(0.0f));
-	const bool UploadRun = g_Config.m_DcRecordsWebhookUrl[0] && !IsPractice(m_Core.Team(ClientId)) && !pPlayer->m_NotEligibleForFinish && !((CConsole *)GameServer()->Console())->Cheated();
+	const bool UploadRun = g_Config.m_DcRecordsWebhookUrl[0] && !Server()->IsMapFlipped() && !IsPractice(m_Core.Team(ClientId)) && !pPlayer->m_NotEligibleForFinish && !((CConsole *)GameServer()->Console())->Cheated();
 	if(g_Config.m_DcRecordsWebhookUrl[0])
 	{
 		if(UploadRun)
@@ -972,17 +972,20 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 
 	bool NeedToSendNewServerRecord = false;
 	// update server best time
-	if(!GameServer()->m_pController->m_CurrentRecord.has_value())
+	if(!Server()->IsMapFlipped())
 	{
-		GameServer()->Score()->LoadBestTime();
-	}
-	else if(Time < GameServer()->m_pController->m_CurrentRecord)
-	{
-		// check for nameless
-		if(g_Config.m_SvNamelessScore || !str_startswith(Server()->ClientName(ClientId), "nameless tee"))
+		if(!GameServer()->m_pController->m_CurrentRecord.has_value())
 		{
-			GameServer()->m_pController->m_CurrentRecord = Time;
-			NeedToSendNewServerRecord = true;
+			GameServer()->Score()->LoadBestTime();
+		}
+		else if(Time < GameServer()->m_pController->m_CurrentRecord)
+		{
+			// check for nameless
+			if(g_Config.m_SvNamelessScore || !str_startswith(Server()->ClientName(ClientId), "nameless tee"))
+			{
+				GameServer()->m_pController->m_CurrentRecord = Time;
+				NeedToSendNewServerRecord = true;
+			}
 		}
 	}
 
@@ -1010,8 +1013,9 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 	}
 
 	// <FoxNet
-	GameServer()->m_Quests.OnRaceFinish(ClientId);
-	if(pPlayer->Acc()->m_LoggedIn && g_Config.m_SvAccounts && !pPlayer->m_NotEligibleForFinish && !GameServer()->Console()->Cheated())
+	if(!Server()->IsMapFlipped())
+		GameServer()->m_Quests.OnRaceFinish(ClientId);
+	if(pPlayer->Acc()->m_LoggedIn && g_Config.m_SvAccounts && !Server()->IsMapFlipped() && !pPlayer->m_NotEligibleForFinish && !GameServer()->Console()->Cheated())
 	{
 		int64_t XP = 0;
 		if(GameServer()->m_MapInfoCache.m_Points > 0)
@@ -1229,7 +1233,14 @@ void CGameTeams::ProcessSaveTeam()
 {
 	for(int Team = 0; Team < NUM_DDRACE_TEAMS; Team++)
 	{
-		if(m_apSaveTeamResult[Team] == nullptr || !m_apSaveTeamResult[Team]->m_Completed)
+		if(m_apSaveTeamResult[Team] == nullptr)
+			continue;
+		if(Server()->IsMapFlipped())
+		{
+			m_apSaveTeamResult[Team] = nullptr;
+			continue;
+		}
+		if(!m_apSaveTeamResult[Team]->m_Completed)
 			continue;
 
 		int Size = m_apSaveTeamResult[Team]->m_SavedTeam.GetMembersCount();

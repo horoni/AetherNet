@@ -749,6 +749,11 @@ void CGameContext::ConDrySave(IConsole::IResult *pResult, void *pUserData)
 	CPlayer *pPlayer = pSelf->m_apPlayers[pResult->m_ClientId];
 	if(!pPlayer || !pSelf->Server()->IsRconAuthedAdmin(pResult->m_ClientId))
 		return;
+	if(pSelf->Server()->IsMapFlipped())
+	{
+		pSelf->SendChatTarget(pResult->m_ClientId, "Saves are unavailable while the map is flipped");
+		return;
+	}
 
 	CSaveTeam SavedTeam;
 	int Team = pSelf->GetDDRaceTeam(pResult->m_ClientId);

@@ -348,7 +348,7 @@ namespace
 				Angle = 180 - Angle;
 				Angle *= -1;
 				Angle = 180 - Angle;
-				Angle %= 360;
+				Angle = ((Angle % 360) + 360) % 360;
 			}
 			WriteLEI16(pTile + 4, (int16_t)Angle);
 		}
@@ -643,14 +643,20 @@ namespace
 		if(EnvelopeNum <= 0)
 			return true;
 		if(EnvelopeStart < 0 || (int64_t)EnvelopeStart + EnvelopeNum > (int64_t)Items.size())
+		{
+			log_error("foxnet/map_flip", "invalid envelope item range");
 			return false;
+		}
 
 		bool UpstreamBezier = false;
 		for(int i = 0; i < EnvelopeNum; i++)
 		{
 			const std::vector<unsigned char> &ItemData = Items[EnvelopeStart + i].m_Data;
 			if(ItemData.size() < 16)
+			{
+				log_error("foxnet/map_flip", "invalid envelope item size");
 				return false;
+			}
 			const int Version = ReadHostI32(ItemData.data());
 			if(Version >= CMapItemEnvelope::VERSION_TEEWORLDS_BEZIER)
 			{
@@ -664,7 +670,15 @@ namespace
 		if(PointNum > 0)
 		{
 			if(PointStart < 0 || PointStart >= (int)Items.size())
+			{
+				log_error("foxnet/map_flip", "invalid envelope point item range");
 				return false;
+			}
+			if(Items[PointStart].m_Data.size() % PointSize != 0)
+			{
+				log_error("foxnet/map_flip", "invalid envelope point data size");
+				return false;
+			}
 			NumPointsMax = Items[PointStart].m_Data.size() / PointSize;
 		}
 		std::vector<unsigned char> PositionPoints(NumPointsMax, 0);
@@ -673,7 +687,10 @@ namespace
 		{
 			const std::vector<unsigned char> &ItemData = Items[EnvelopeStart + i].m_Data;
 			if(ItemData.size() < 16)
+			{
+				log_error("foxnet/map_flip", "invalid envelope item size");
 				return false;
+			}
 			const int Channels = ReadHostI32(ItemData.data() + 4);
 			if(Channels != 3)
 				continue;
@@ -713,24 +730,42 @@ namespace
 					FlipEnvelopeBezier(pPoint + sizeof(CEnvPoint), FlipX, FlipY, Failed);
 			}
 			if(Failed)
+			{
+				log_error("foxnet/map_flip", "envelope point overflow");
 				return false;
+			}
 		}
 
-		if(!UpstreamBezier && BezierNum > 0 && BezierStart >= 0 && BezierStart < (int)Items.size() && NumPointsMax > 0)
+		if(!UpstreamBezier && BezierNum > 0)
 		{
-			std::vector<unsigned char> &Bezier = Items[BezierStart].m_Data;
-			const size_t BezierCount = Bezier.size() / sizeof(CEnvPointBezier);
-			if(BezierCount == NumPointsMax)
+			if(BezierStart < 0 || BezierStart >= (int)Items.size())
 			{
-				bool Failed = false;
-				for(size_t PointIndex = 0; PointIndex < NumPointsMax && !Failed; PointIndex++)
-				{
-					if(PositionPoints[PointIndex] == 0)
-						continue;
-					FlipEnvelopeBezier(Bezier.data() + PointIndex * sizeof(CEnvPointBezier), FlipX, FlipY, Failed);
-				}
-				if(Failed)
-					return false;
+				log_error("foxnet/map_flip", "invalid envelope bezier item range");
+				return false;
+			}
+			std::vector<unsigned char> &Bezier = Items[BezierStart].m_Data;
+			if(Bezier.size() % sizeof(CEnvPointBezier) != 0)
+			{
+				log_error("foxnet/map_flip", "invalid envelope bezier data size");
+				return false;
+			}
+			const size_t BezierCount = Bezier.size() / sizeof(CEnvPointBezier);
+			if(BezierCount != NumPointsMax)
+			{
+				log_error("foxnet/map_flip", "envelope bezier point count mismatch");
+				return false;
+			}
+			bool Failed = false;
+			for(size_t PointIndex = 0; PointIndex < NumPointsMax && !Failed; PointIndex++)
+			{
+				if(PositionPoints[PointIndex] == 0)
+					continue;
+				FlipEnvelopeBezier(Bezier.data() + PointIndex * sizeof(CEnvPointBezier), FlipX, FlipY, Failed);
+			}
+			if(Failed)
+			{
+				log_error("foxnet/map_flip", "envelope bezier overflow");
+				return false;
 			}
 		}
 		return true;
@@ -746,23 +781,28 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 	if(pData == nullptr || Size == 0 || (!FlipX && !FlipY))
 		return false;
 
+	auto Fail = [](const char *pReason) {
+		log_error("foxnet/map_flip", "failed to flip map: %s", pReason);
+		return false;
+	};
+
 	try
 	{
 	// Ensure the source is a valid map before inspecting raw structures.
 	{
 		CMap CheckMap;
 		if(!CheckMap.LoadFromMemory("map", "map", pData, Size))
-			return false;
+			return Fail("source map is invalid");
 	}
 
 	CDataFileReader Reader;
 	if(!Reader.OpenFromMemory("map", "map", pData, Size))
-		return false;
+		return Fail("could not open source map");
 
 	const int NumItems = Reader.NumItems();
 	const int NumData = Reader.NumData();
 	if(NumItems < 0 || NumData < 0)
-		return false;
+		return Fail("invalid item or data count");
 	std::vector<CItem> Items(NumItems);
 	for(int i = 0; i < NumItems; i++)
 	{
@@ -770,7 +810,7 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 		void *pItem = Reader.GetRawItem(i, &Type, &Id);
 		const int ItemSize = Reader.GetItemSize(i);
 		if(pItem == nullptr || ItemSize < 0)
-			return false;
+			return Fail("invalid map item data");
 		Items[i].m_Type = Type;
 		Items[i].m_Id = Id;
 		Items[i].m_Data.resize(ItemSize);
@@ -830,9 +870,9 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 	Reader.GetType(MAPITEMTYPE_GROUP, &GroupsStart, &GroupsNum);
 	Reader.GetType(MAPITEMTYPE_LAYER, &LayersStart, &LayersNum);
 	if(GroupsNum <= 0 || LayersNum <= 0)
-		return false;
+		return Fail("map has no groups or layers");
 	if(GroupsStart < 0 || GroupsStart + GroupsNum > NumItems || LayersStart < 0 || LayersStart + LayersNum > NumItems)
-		return false;
+		return Fail("invalid group or layer range");
 
 	std::vector<CGroupInfo> Groups(GroupsNum);
 	std::vector<CLayerInfo> Layers(LayersNum);
@@ -844,43 +884,43 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 		const int GroupItemIndex = GroupsStart + GroupIndex;
 		std::vector<unsigned char> &GroupData = Items[GroupItemIndex].m_Data;
 		if(GroupData.size() < sizeof(CMapItemGroup_v1))
-			return false;
+			return Fail("invalid group item size");
 		CGroupInfo &Group = Groups[GroupIndex];
 		Group.m_ItemIndex = GroupItemIndex;
 		Group.m_StartLayer = ReadHostI32(GroupData.data() + 20);
 		Group.m_NumLayers = ReadHostI32(GroupData.data() + 24);
 		if(Group.m_StartLayer < 0 || Group.m_NumLayers < 0 ||
 			(int64_t)Group.m_StartLayer + Group.m_NumLayers > LayersNum)
-			return false;
+			return Fail("invalid group layer range");
 		for(int LayerIndex = 0; LayerIndex < Group.m_NumLayers; LayerIndex++)
 		{
 			const int LocalLayerIndex = Group.m_StartLayer + LayerIndex;
 			CLayerInfo &Layer = Layers[LocalLayerIndex];
 			if(Layer.m_Used)
-				return false;
+				return Fail("layer referenced by multiple groups");
 			Layer.m_Used = true;
 			const int LayerItemIndex = LayersStart + LocalLayerIndex;
 			Layer.m_ItemIndex = LayerItemIndex;
 			std::vector<unsigned char> &LayerData = Items[LayerItemIndex].m_Data;
 			if(LayerData.size() < sizeof(CMapItemLayer))
-				return false;
+				return Fail("invalid layer item size");
 			Layer.m_Type = ReadHostI32(LayerData.data() + 4);
 			if(Layer.m_Type != LAYERTYPE_TILES)
 				continue;
 
 			if(LayerData.size() < sizeof(CMapItemLayerTilemap_v2))
-				return false;
+				return Fail("invalid tile layer item size");
 			Layer.m_TileVersion = ReadHostI32(LayerData.data() + 12);
 			if(Layer.m_TileVersion < 2 || Layer.m_TileVersion > 4)
-				return false;
+				return Fail("unsupported tile layer version");
 			Layer.m_Width = ReadHostI32(LayerData.data() + 16);
 			Layer.m_Height = ReadHostI32(LayerData.data() + 20);
 			if(Layer.m_Width < 2 || Layer.m_Height < 2)
-				return false;
+				return Fail("invalid tile layer dimensions");
 			const int TileFlags = ReadHostI32(LayerData.data() + 24);
 			const int SetPhysics = TileFlags & PhysicsMask;
 			if((SetPhysics & (SetPhysics - 1)) != 0)
-				return false;
+				return Fail("tile layer has multiple physics flags");
 			if(SetPhysics == 0)
 			{
 				Layer.m_TileKind = FLIPTILE_REGULAR;
@@ -923,17 +963,17 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 					DataOffset = Layer.m_TileVersion == 2 ? 76 : 88;
 				}
 				if(DataOffset == 0 || LayerData.size() < DataOffset + 4)
-					return false;
+					return Fail("invalid physics tile layer data offset");
 				Layer.m_ActiveData = ReadHostI32(LayerData.data() + DataOffset);
 			}
 			if(Layer.m_ActiveData < 0 || Layer.m_ActiveData >= NumData)
-				return false;
+				return Fail("tile layer references invalid data block");
 			Group.m_AlignWidth = std::max(Group.m_AlignWidth, Layer.m_Width);
 			Group.m_AlignHeight = std::max(Group.m_AlignHeight, Layer.m_Height);
 		}
 	}
 	if(GameLayerLocal < 0)
-		return false;
+		return Fail("map has no game layer");
 
 	// Even layers not referenced by any group remain part of the raw map.
 	// Count their data references so a transformed data block cannot be
@@ -989,7 +1029,7 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 	int32_t GameWidthBits;
 	int32_t GameHeightBits;
 	if(!TilesToI27F5(GameWidth, GameWidthBits) || !TilesToI27F5(GameHeight, GameHeightBits))
-		return false;
+		return Fail("game layer dimensions are too large");
 
 	for(CGroupInfo &Group : Groups)
 	{
@@ -999,38 +1039,38 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 			Group.m_AlignHeight = GameHeight;
 		std::vector<unsigned char> &GroupData = Items[Group.m_ItemIndex].m_Data;
 		if(GroupData.size() < sizeof(CMapItemGroup_v1))
-			return false;
+			return Fail("invalid group item size");
 		const int Version = ReadHostI32(GroupData.data());
 		if(FlipX)
 		{
 			int32_t AlignWidthBits;
 			if(!TilesToI27F5(Group.m_AlignWidth, AlignWidthBits))
-				return false;
+				return Fail("group width is too large");
 			int32_t NewOffset;
 			if(!CalcNewOffset(ReadHostI32(GroupData.data() + 4), GameWidthBits,
 				   ReadHostI32(GroupData.data() + 12), AlignWidthBits, NewOffset))
-				return false;
+				return Fail("group x offset overflow");
 			WriteHostI32(GroupData.data() + 4, NewOffset);
 		}
 		if(FlipY)
 		{
 			int32_t AlignHeightBits;
 			if(!TilesToI27F5(Group.m_AlignHeight, AlignHeightBits))
-				return false;
+				return Fail("group height is too large");
 			int32_t NewOffset;
 			if(!CalcNewOffset(ReadHostI32(GroupData.data() + 8), GameHeightBits,
 				   ReadHostI32(GroupData.data() + 16), AlignHeightBits, NewOffset))
-				return false;
+				return Fail("group y offset overflow");
 			WriteHostI32(GroupData.data() + 8, NewOffset);
 		}
-		if(!Group.m_Physics && Version >= 2 && GroupData.size() >= 48)
+		if(!Group.m_Physics && Version >= 2 && GroupData.size() >= 48 && ReadHostI32(GroupData.data() + 28) != 0)
 		{
 			if(FlipX)
 			{
 				int32_t NewClip;
 				if(!CalcNewClipPos(GameWidthBits, ReadHostI32(GroupData.data() + 32),
 					   ReadHostI32(GroupData.data() + 40), NewClip))
-					return false;
+					return Fail("group x clip overflow");
 				WriteHostI32(GroupData.data() + 32, NewClip);
 			}
 			if(FlipY)
@@ -1038,7 +1078,7 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 				int32_t NewClip;
 				if(!CalcNewClipPos(GameHeightBits, ReadHostI32(GroupData.data() + 36),
 					   ReadHostI32(GroupData.data() + 44), NewClip))
-					return false;
+					return Fail("group y clip overflow");
 				WriteHostI32(GroupData.data() + 36, NewClip);
 			}
 		}
@@ -1063,39 +1103,39 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 				if(!TransformTileData(Reader, Layer.m_ActiveData, Layer.m_TileKind, Layer.m_TileVersion,
 					   Layer.m_Width, Layer.m_Height, NewWidth, NewHeight,
 					   Group.m_AlignWidth, Group.m_AlignHeight, FlipX, FlipY, Data))
-					return false;
+					return Fail("tile layer data transform failed");
 				if(!SetTransformedData(Layer.m_ActiveData, std::move(Data)))
-					return false;
+					return Fail("tile layer shares transformed data block");
 			}
 			else if(Layer.m_Type == LAYERTYPE_QUADS)
 			{
 				if(LayerData.size() < 28)
-					return false;
+					return Fail("invalid quad layer item size");
 				const int NumQuads = ReadHostI32(LayerData.data() + 16);
 				const int DataIndex = ReadHostI32(LayerData.data() + 20);
 				if(NumQuads < 0)
-					return false;
+					return Fail("invalid quad count");
 				if(NumQuads == 0)
 					continue;
 				AddDataRef(DataIndex);
 				std::vector<unsigned char> Data;
 				if(!TransformQuadData(Reader, DataIndex, NumQuads, Group.m_AlignWidth, Group.m_AlignHeight,
 					   FlipX, FlipY, Data))
-					return false;
+					return Fail("quad layer data transform failed");
 				if(!SetTransformedData(DataIndex, std::move(Data)))
-					return false;
+					return Fail("quad layer shares transformed data block");
 			}
 			else if(Layer.m_Type == LAYERTYPE_SOUNDS || Layer.m_Type == LAYERTYPE_SOUNDS_DEPRECATED)
 			{
 				if(LayerData.size() < 28)
-					return false;
+					return Fail("invalid sound layer item size");
 				const int Version = ReadHostI32(LayerData.data() + 12);
 				if(Version < 1 || Version > 2)
-					return false;
+					return Fail("unsupported sound layer version");
 				const int NumSources = ReadHostI32(LayerData.data() + 16);
 				const int DataIndex = ReadHostI32(LayerData.data() + 20);
 				if(NumSources < 0)
-					return false;
+					return Fail("invalid sound source count");
 				if(NumSources == 0)
 					continue;
 				AddDataRef(DataIndex);
@@ -1103,9 +1143,9 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 				std::vector<unsigned char> Data;
 				if(!TransformSoundData(Reader, DataIndex, NumSources, SourceSize,
 					   Group.m_AlignWidth, Group.m_AlignHeight, FlipX, FlipY, Data))
-					return false;
+					return Fail("sound layer data transform failed");
 				if(!SetTransformedData(DataIndex, std::move(Data)))
-					return false;
+					return Fail("sound layer shares transformed data block");
 			}
 		}
 	}
@@ -1113,17 +1153,17 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 	for(int i = 0; i < NumData; i++)
 	{
 		if(TransformedData[i].has_value() && DataRefCounts[i] != 1)
-			return false;
+			return Fail("transformed data block is shared");
 	}
 
 	if(!TransformEnvelopes(Reader, Items, FlipX, FlipY))
-		return false;
+		return Fail("envelope transform failed");
 
 	CDataFileWriter Writer;
 	for(const CItem &Item : Items)
 	{
 		if(Writer.AddRawItem(Item.m_Type, Item.m_Id, Item.m_Data.size(), Item.m_Data.empty() ? nullptr : Item.m_Data.data()) < 0)
-			return false;
+			return Fail("could not write map items");
 	}
 	for(int i = 0; i < NumData; i++)
 	{
@@ -1131,33 +1171,46 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 		{
 			const std::vector<unsigned char> &Data = *TransformedData[i];
 			if(Data.empty() || Data.size() > (size_t)std::numeric_limits<int>::max())
-				return false;
+				return Fail("invalid transformed data size");
 			if(Writer.AddData(Data.size(), Data.data()) < 0)
-				return false;
+				return Fail("could not write transformed data block");
 		}
 		else
 		{
 			const unsigned char *pDataBlock;
 			size_t DataSize;
 			if(!GetDataBlock(Reader, i, pDataBlock, DataSize) || DataSize > (size_t)std::numeric_limits<int>::max())
-				return false;
+				return Fail("could not read source data block");
 			if(Writer.AddData(DataSize, pDataBlock) < 0)
-				return false;
+				return Fail("could not copy source data block");
 		}
 	}
+	// Release the source reader and temporary item/data buffers before
+	// allocating the finished output buffer.
+	Reader.Close();
+	Items.clear();
+	Items.shrink_to_fit();
+	TransformedData.clear();
+	TransformedData.shrink_to_fit();
+	Groups.clear();
+	Groups.shrink_to_fit();
+	Layers.clear();
+	Layers.shrink_to_fit();
+	DataRefCounts.clear();
+	DataRefCounts.shrink_to_fit();
 	size_t OutSize = 0;
 	void *pOut = Writer.FinishToMemory(&OutSize);
 	if(pOut == nullptr || OutSize == 0)
 	{
 		free(pOut);
-		return false;
+		return Fail("could not finish map datafile");
 	}
 	auto FreeOutput = [](void *p) { free(p); };
 	std::unique_ptr<void, decltype(FreeOutput)> OutputGuard(pOut, FreeOutput);
 	{
 		CMap CheckMap;
 		if(!CheckMap.LoadFromMemory("map", "map", pOut, OutSize))
-			return false;
+			return Fail("flipped map failed validation");
 	}
 	*ppOutputData = OutputGuard.release();
 	*pOutputSize = OutSize;

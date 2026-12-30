@@ -1859,6 +1859,9 @@ void CServer::SendMapData(int ClientId, int Chunk)
 		}
 	}
 
+	if(pMapData == nullptr || MapSize == 0)
+		return;
+
 	unsigned int ChunkSize = NET_MAX_CHUNK_SIZE - 128;
 	unsigned int Offset = Chunk * ChunkSize;
 	int Last = 0;

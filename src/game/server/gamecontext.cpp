@@ -76,6 +76,84 @@
 
 static bool BuildRandomMapVoteCommand(const char *pBaseCommand, const char *pReason, const std::vector<std::string> &vSizes, char *pCommand, int CommandSize);
 
+// Mirrors console parsing so chained or quoted commands are classified the
+// same way they will be executed.
+static bool IsMapVoteCommand(const char *pStr)
+{
+	static const char *const s_apMapCommands[] = {
+		"sv_map",
+		"change_map",
+		"random_map",
+		"random_unfinished_map",
+		"flip_map_x",
+		"flip_map_y",
+	};
+	if(pStr == nullptr)
+		return false;
+	// CConsole::ExecuteLineStroked strips this exact prefix once.
+	const char *pWithoutPrefix = str_startswith(pStr, "mc;");
+	if(pWithoutPrefix != nullptr)
+		pStr = pWithoutPrefix;
+	while(pStr != nullptr && *pStr != '\0')
+	{
+		// CConsole::CParsedCommand(pStr, true)
+		const char *pEnd = pStr;
+		const char *pNextPart = nullptr;
+		bool InString = false;
+		bool IsEscaping = false;
+		while(*pEnd)
+		{
+			if(IsEscaping)
+			{
+				IsEscaping = false;
+			}
+			else if(*pEnd == '"')
+			{
+				InString = !InString;
+			}
+			else if(InString && *pEnd == '\\')
+			{
+				IsEscaping = true;
+			}
+			if(!InString)
+			{
+				if(*pEnd == ';')
+				{
+					pNextPart = pEnd + 1;
+					break;
+				}
+				else if(*pEnd == '#')
+				{
+					break;
+				}
+			}
+			pEnd++;
+		}
+		// CConsole::ParseStart truncates to the console command buffer.
+		constexpr int CONSOLE_STRING_LENGTH = 8192;
+		const int Length = (int)(pEnd - pStr) + 1;
+		char aStorage[CONSOLE_STRING_LENGTH + 1];
+		int CopySize = (int)sizeof(aStorage);
+		if(Length < CopySize)
+			CopySize = Length;
+		str_copy(aStorage, pStr, CopySize);
+		char *pCommand = str_skip_whitespaces(aStorage);
+		char *pCommandEnd = str_skip_to_whitespace(pCommand);
+		if(*pCommandEnd != '\0')
+			*pCommandEnd = '\0';
+		if(*pCommand != '\0')
+		{
+			for(const char *pMapCommand : s_apMapCommands)
+			{
+				if(str_comp_nocase(pCommand, pMapCommand) == 0)
+					return true;
+			}
+		}
+		pStr = pNextPart;
+	}
+	return false;
+}
+
 // Not thread-safe!
 class CClientChatLogger : public ILogger
 {
@@ -1296,7 +1374,7 @@ void CGameContext::AbortTeamVoteOnKick(int ClientId)
 
 bool CGameContext::IsMapVote() const
 {
-	return str_find_nocase(m_aVoteCommand, "sv_map ") || str_find_nocase(m_aVoteCommand, "change_map ") || str_find_nocase(m_aVoteCommand, "random_map") || str_find_nocase(m_aVoteCommand, "random_unfinished_map") || str_find_nocase(m_aVoteCommand, "flip_map_x") || str_find_nocase(m_aVoteCommand, "flip_map_y");
+	return IsMapVoteCommand(m_aVoteCommand);
 }
 // FoxNet>
 
@@ -1776,7 +1854,7 @@ void CGameContext::OnTick()
 	// check for map info result from database
 	if(m_pLoadMapInfoResult != nullptr && m_pLoadMapInfoResult->m_Completed)
 	{
-		if(m_pLoadMapInfoResult->m_Success && m_pLoadMapInfoResult->m_Data.m_aaMessages[0][0] != '\0')
+		if(!Server()->IsMapFlipped() && m_pLoadMapInfoResult->m_Success && m_pLoadMapInfoResult->m_Data.m_aaMessages[0][0] != '\0')
 		{
 			str_copy(m_aMapInfoMessage, m_pLoadMapInfoResult->m_Data.m_aaMessages[0]);
 			CNetMsg_Sv_MapInfo MapInfoMsg;
@@ -2693,7 +2771,7 @@ void CGameContext::OnCallVoteNetMessage(const CNetMsg_Cl_CallVote *pMsg, int Cli
 					SendChatTarget(ClientId, "Invalid option");
 					return;
 				}
-				if((str_find(pOption->m_aCommand, "sv_map ") != nullptr || str_find(pOption->m_aCommand, "change_map ") != nullptr || str_find(pOption->m_aCommand, "random_map") != nullptr || str_find(pOption->m_aCommand, "random_unfinished_map") != nullptr || str_find(pOption->m_aCommand, "flip_map_x") != nullptr || str_find(pOption->m_aCommand, "flip_map_y") != nullptr) && RateLimitPlayerMapVote(ClientId))
+				if(IsMapVoteCommand(pOption->m_aCommand) && RateLimitPlayerMapVote(ClientId))
 				{
 					return;
 				}
@@ -2715,7 +2793,7 @@ void CGameContext::OnCallVoteNetMessage(const CNetMsg_Cl_CallVote *pMsg, int Cli
 				// <FoxNet
 				if(m_MapVoteLock)
 				{
-					if(str_startswith(aCmd, "sv_map ") || str_startswith(aCmd, "change_map ") || str_startswith(aCmd, "random_map") || str_startswith(aCmd, "random_unfinished_map") || str_startswith(aCmd, "flip_map_x") || str_startswith(aCmd, "flip_map_y"))
+					if(IsMapVoteCommand(aCmd))
 					{
 						SendChatTarget(ClientId, "Map votes are currently locked");
 						return;

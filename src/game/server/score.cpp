@@ -124,6 +124,8 @@ CScore::CScore(CGameContext *pGameServer, CDbConnectionPool *pPool) :
 
 void CScore::LoadBestTime()
 {
+	if(Server()->IsMapFlipped())
+		return;
 	if(m_pGameServer->m_pController->m_pLoadBestTimeResult)
 		return; // already in progress
 
@@ -137,6 +139,8 @@ void CScore::LoadBestTime()
 
 void CScore::LoadMapInfo()
 {
+	if(Server()->IsMapFlipped())
+		return;
 	if(m_pGameServer->m_pLoadMapInfoResult)
 		return; // already in progress
 
@@ -151,11 +155,18 @@ void CScore::LoadMapInfo()
 
 void CScore::LoadPlayerData(int ClientId, const char *pName)
 {
+	if(Server()->IsMapFlipped())
+		return;
 	ExecPlayerThread(CScoreWorker::LoadPlayerData, "load player data", ClientId, pName, 0);
 }
 
 void CScore::LoadPlayerTimeCp(int ClientId, const char *pName)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Checkpoint times are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	ExecPlayerThread(CScoreWorker::LoadPlayerTimeCp, "load player timecp", ClientId, pName, 0);
@@ -177,6 +188,8 @@ void CScore::MapInfo(int ClientId, const char *pMapName)
 
 void CScore::SaveScore(int ClientId, int TimeTicks, const char *pTimestamp, const float aTimeCp[NUM_CHECKPOINTS], bool NotEligible)
 {
+	if(Server()->IsMapFlipped())
+		return;
 	CConsole *pCon = (CConsole *)GameServer()->Console();
 	if(pCon->Cheated() || NotEligible)
 		return;
@@ -205,6 +218,8 @@ void CScore::SaveScore(int ClientId, int TimeTicks, const char *pTimestamp, cons
 
 void CScore::SaveTeamScore(int Team, int *pClientIds, unsigned int Size, int TimeTicks, const char *pTimestamp)
 {
+	if(Server()->IsMapFlipped())
+		return;
 	CConsole *pCon = (CConsole *)GameServer()->Console();
 	if(pCon->Cheated())
 		return;
@@ -237,6 +252,11 @@ void CScore::SaveTeamScore(int Team, int *pClientIds, unsigned int Size, int Tim
 
 void CScore::ShowRank(int ClientId, const char *pName)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Rankings are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	ExecPlayerThread(CScoreWorker::ShowRank, "show rank", ClientId, pName, 0);
@@ -245,6 +265,8 @@ void CScore::ShowRank(int ClientId, const char *pName)
 std::shared_ptr<std::atomic<int>> CScore::QueryRunRank(int ClientId, float Time, bool ScoreQueued)
 {
 	auto pRank = std::make_shared<std::atomic<int>>(-1);
+	if(Server()->IsMapFlipped())
+		return pRank;
 	auto Tmp = std::make_unique<CSqlPlayerRequest>(std::make_shared<CScorePlayerResult>());
 	str_copy(Tmp->m_aMap, GameServer()->MapName(ClientId));
 	Tmp->m_RunTime = Time;
@@ -257,6 +279,11 @@ std::shared_ptr<std::atomic<int>> CScore::QueryRunRank(int ClientId, float Time,
 
 void CScore::ShowTeamRank(int ClientId, const char *pName)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Rankings are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	ExecPlayerThread(CScoreWorker::ShowTeamRank, "show team rank", ClientId, pName, 0);
@@ -264,6 +291,11 @@ void CScore::ShowTeamRank(int ClientId, const char *pName)
 
 void CScore::ShowTop(int ClientId, int Offset)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Rankings are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	ExecPlayerThread(CScoreWorker::ShowTop, "show top5", ClientId, "", Offset);
@@ -271,6 +303,11 @@ void CScore::ShowTop(int ClientId, int Offset)
 
 void CScore::ShowTeamTop5(int ClientId, int Offset)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Rankings are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	ExecPlayerThread(CScoreWorker::ShowTeamTop5, "show team top5", ClientId, "", Offset);
@@ -278,6 +315,11 @@ void CScore::ShowTeamTop5(int ClientId, int Offset)
 
 void CScore::ShowPlayerTeamTop5(int ClientId, const char *pName, int Offset)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Rankings are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	ExecPlayerThread(CScoreWorker::ShowPlayerTeamTop5, "show team top5 player", ClientId, pName, Offset);
@@ -285,6 +327,11 @@ void CScore::ShowPlayerTeamTop5(int ClientId, const char *pName, int Offset)
 
 void CScore::ShowTimes(int ClientId, int Offset)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Times are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	ExecPlayerThread(CScoreWorker::ShowTimes, "show times", ClientId, "", Offset);
@@ -292,6 +339,11 @@ void CScore::ShowTimes(int ClientId, int Offset)
 
 void CScore::ShowTimes(int ClientId, const char *pName, int Offset)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Times are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	ExecPlayerThread(CScoreWorker::ShowTimes, "show times", ClientId, pName, Offset);
@@ -352,6 +404,11 @@ void CScore::RandomUnfinishedMap(int ClientId, int MinStars, int MaxStars, const
 
 void CScore::SaveTeam(int ClientId, const char *pCode, const char *pServer)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Saves are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	auto *pController = GameServer()->m_pController;
@@ -399,6 +456,11 @@ void CScore::SaveTeam(int ClientId, const char *pCode, const char *pServer)
 
 void CScore::LoadTeam(const char *pCode, int ClientId)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Saves are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	auto *pController = GameServer()->m_pController;
@@ -451,6 +513,11 @@ void CScore::LoadTeam(const char *pCode, int ClientId)
 
 void CScore::GetSaves(int ClientId)
 {
+	if(Server()->IsMapFlipped())
+	{
+		GameServer()->SendChatTarget(ClientId, "Saves are unavailable while the map is flipped");
+		return;
+	}
 	if(RateLimitPlayer(ClientId))
 		return;
 	ExecPlayerThread(CScoreWorker::GetSaves, "get saves", ClientId, "", 0);
@@ -594,6 +661,8 @@ void CScore::ListDeletedRecords(const char *pName, int Page)
 
 void CScore::CacheMapInfo()
 {
+	if(Server()->IsMapFlipped())
+		return;
 	if(GameServer()->m_pMapCacheResult)
 		return; // already in progress
 

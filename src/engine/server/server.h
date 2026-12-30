@@ -547,6 +547,7 @@ public:
 	void ChangeMap(const char *pMap) override;
 	void ReloadMap() override;
 	void FlipMap(bool FlipX, bool FlipY) override;
+	bool IsMapFlipped() const override { return m_FlipX || m_FlipY; }
 	int LoadMap(const char *pMapName);
 	void WritePortFile();
 

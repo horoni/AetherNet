@@ -150,6 +150,8 @@ void CGameContext::UpdateMapInfoCache()
 	{
 		const std::shared_ptr<CScoreMapCacheResult> pResult = std::move(m_pMapCacheResult);
 		m_pMapCacheResult = nullptr;
+		if(Server()->IsMapFlipped())
+			return;
 		m_MapInfoCached = pResult->m_Success;
 		if(!pResult->m_Success)
 		{
@@ -168,7 +170,7 @@ void CGameContext::UpdateMapInfoCache()
 		}
 	}
 
-	if(!m_MapInfoCached && !m_pMapCacheResult && Score() && g_Config.m_SvAccounts && Server()->Tick() >= m_NextMapInfoTry)
+	if(!Server()->IsMapFlipped() && !m_MapInfoCached && !m_pMapCacheResult && Score() && g_Config.m_SvAccounts && Server()->Tick() >= m_NextMapInfoTry)
 		Score()->CacheMapInfo();
 }
 

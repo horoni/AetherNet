@@ -354,6 +354,8 @@ public:
 	// <FoxNet
 	// Toggle the requested axis of the current map and reload it in memory.
 	virtual void FlipMap(bool FlipX, bool FlipY) = 0;
+	// Whether the currently loaded map is a committed flipped variant.
+	virtual bool IsMapFlipped() const = 0;
 	// FoxNet>
 
 	virtual void DemoRecorder_HandleAutoStart() = 0;

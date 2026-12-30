@@ -1124,6 +1124,11 @@ void CGameContext::ConRemoveMapEntry(IConsole::IResult *pResult, void *pUserData
 void CGameContext::ConInsertRecord(IConsole::IResult *pResult, void *pUserData)
 {
 	CGameContext *pSelf = (CGameContext *)pUserData;
+	if(pResult->NumArguments() <= 2 && pSelf->Server()->IsMapFlipped())
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "score", "Specify a map name explicitly while the current map is flipped");
+		return;
+	}
 	const char *pName = pResult->GetString(0);
 	float Time = pResult->GetFloat(1);
 	const char *pMap = pResult->NumArguments() > 2 ? pResult->GetString(2) : pSelf->Map()->BaseName();
@@ -1143,6 +1148,11 @@ void CGameContext::ConInsertRecord(IConsole::IResult *pResult, void *pUserData)
 void CGameContext::ConRemoveRecord(IConsole::IResult *pResult, void *pUserData)
 {
 	CGameContext *pSelf = (CGameContext *)pUserData;
+	if(pResult->NumArguments() <= 1 && pSelf->Server()->IsMapFlipped())
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "score", "Specify a map name explicitly while the current map is flipped");
+		return;
+	}
 	const char *pName = pResult->GetString(0);
 	const char *pMap = pResult->NumArguments() > 1 ? pResult->GetString(1) : pSelf->Map()->BaseName();
 	pSelf->Score()->RemovePlayerRecords(pName, pMap);
@@ -1160,6 +1170,11 @@ void CGameContext::ConRemoveRecord(IConsole::IResult *pResult, void *pUserData)
 void CGameContext::ConRemoveRecordWithTime(IConsole::IResult *pResult, void *pUserData)
 {
 	CGameContext *pSelf = (CGameContext *)pUserData;
+	if(pResult->NumArguments() <= 2 && pSelf->Server()->IsMapFlipped())
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "score", "Specify a map name explicitly while the current map is flipped");
+		return;
+	}
 	const char *pName = pResult->GetString(0);
 	int64_t TimeCentiseconds;
 	if(!ParseRecordTimeCentiseconds(pResult->GetString(1), TimeCentiseconds))
@@ -1201,6 +1216,11 @@ void CGameContext::ConRemoveAllRecords(IConsole::IResult *pResult, void *pUserDa
 void CGameContext::ConRestoreRecord(IConsole::IResult *pResult, void *pUserData)
 {
 	CGameContext *pSelf = (CGameContext *)pUserData;
+	if(pResult->NumArguments() <= 1 && pSelf->Server()->IsMapFlipped())
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "score", "Specify a map name explicitly while the current map is flipped");
+		return;
+	}
 	const char *pName = pResult->GetString(0);
 	const char *pMap = pResult->NumArguments() > 1 ? pResult->GetString(1) : pSelf->Map()->BaseName();
 	pSelf->Score()->RestorePlayerRecords(pName, pMap);
@@ -1218,6 +1238,11 @@ void CGameContext::ConRestoreRecord(IConsole::IResult *pResult, void *pUserData)
 void CGameContext::ConRestoreRecordWithTime(IConsole::IResult *pResult, void *pUserData)
 {
 	CGameContext *pSelf = (CGameContext *)pUserData;
+	if(pResult->NumArguments() <= 2 && pSelf->Server()->IsMapFlipped())
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "score", "Specify a map name explicitly while the current map is flipped");
+		return;
+	}
 	const char *pName = pResult->GetString(0);
 	int64_t TimeCentiseconds;
 	if(!ParseRecordTimeCentiseconds(pResult->GetString(1), TimeCentiseconds))
@@ -2378,8 +2403,8 @@ void CGameContext::RegisterFoxNetCommands()
 
 	Console()->Register("map_vote_lock", "", CFGFLAG_SERVER, ConToggleMapVoteLock, this, "Toggle Map Vote Locking");
 
-	Console()->Register("flip_map_x", "", CFGFLAG_SERVER | CFGFLAG_STORE, ConFlipMapX, this, "Flip the current map horizontally");
-	Console()->Register("flip_map_y", "", CFGFLAG_SERVER | CFGFLAG_STORE, ConFlipMapY, this, "Flip the current map vertically");
+	Console()->Register("flip_map_x", "", CFGFLAG_SERVER, ConFlipMapX, this, "Flip the current map horizontally");
+	Console()->Register("flip_map_y", "", CFGFLAG_SERVER, ConFlipMapY, this, "Flip the current map vertically");
 
 	// Cosmetics
 	Console()->Register("c_lovely", "?v[id]", CFGFLAG_SERVER, ConLovely, this, "Makes a player (id) Lovely");

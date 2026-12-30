@@ -517,6 +517,12 @@ void CGameContext::ConMapInfo(IConsole::IResult *pResult, void *pUserData)
 	if(!pPlayer)
 		return;
 
+	if(pResult->NumArguments() == 0 && pSelf->Server()->IsMapFlipped())
+	{
+		pSelf->SendChatTarget(pResult->m_ClientId, "Map info is unavailable for the current map while it is flipped; specify a map name");
+		return;
+	}
+
 	const char *pMapName = pResult->NumArguments() > 0 ? pResult->GetString(0) : pSelf->MapName(pResult->m_ClientId);
 
 	// use cached map info for current map

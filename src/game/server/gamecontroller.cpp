@@ -599,7 +599,7 @@ void IGameController::Tick()
 
 	if(m_pLoadBestTimeResult != nullptr && m_pLoadBestTimeResult->m_Completed)
 	{
-		if(m_pLoadBestTimeResult->m_Success)
+		if(m_pLoadBestTimeResult->m_Success && !Server()->IsMapFlipped())
 		{
 			m_CurrentRecord = m_pLoadBestTimeResult->m_CurrentRecord;
 

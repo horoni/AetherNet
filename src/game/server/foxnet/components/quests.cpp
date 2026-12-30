@@ -1425,7 +1425,7 @@ void CQuests::OnPostTick()
 
 void CQuests::OnRaceFinish(int ClientId)
 {
-	if(!g_Config.m_SvDailyQuests || !CheckClientId(ClientId))
+	if(!g_Config.m_SvDailyQuests || Server()->IsMapFlipped() || !CheckClientId(ClientId))
 		return;
 
 	CRun Run = m_aRuns[ClientId];
