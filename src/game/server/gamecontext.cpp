@@ -5902,8 +5902,9 @@ void CGameContext::SendFinish(int ClientId, float Time, std::optional<float> Pre
 	{
 		RaceFinishMsg.m_Diff = static_cast<int>(time_milliseconds_from_seconds(Time) - time_milliseconds_from_seconds(PreviousBestTime.value()));
 	}
-	RaceFinishMsg.m_RecordPersonal = (!PreviousBestTime.has_value() || Time < PreviousBestTime.value());
-	RaceFinishMsg.m_RecordServer = Time < m_pController->m_CurrentRecord;
+	const bool MapFlipped = Server()->IsMapFlipped();
+	RaceFinishMsg.m_RecordPersonal = !MapFlipped && (!PreviousBestTime.has_value() || Time < PreviousBestTime.value());
+	RaceFinishMsg.m_RecordServer = !MapFlipped && Time < m_pController->m_CurrentRecord;
 	Server()->SendPackMsg(&RaceFinishMsg, MSGFLAG_VITAL | MSGFLAG_NORECORD, g_Config.m_SvHideScore ? ClientId : -1);
 }
 

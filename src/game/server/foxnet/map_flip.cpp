@@ -449,10 +449,17 @@ namespace
 			{
 				for(int NewX = 0; NewX < NewWidth; NewX++)
 				{
-					const int OldX = FlipX ? std::min(NewWidth - 1 - NewX, OldWidth - 1) : NewX;
-					const int OldY = FlipY ? std::min(NewHeight - 1 - NewY, OldHeight - 1) : NewY;
+					const int SourceX = FlipX ? NewWidth - 1 - NewX : NewX;
+					const int SourceY = FlipY ? NewHeight - 1 - NewY : NewY;
+					const bool Visual = Kind == FLIPTILE_REGULAR;
+					const int OldX = Visual ? SourceX : (FlipX ? std::min(SourceX, OldWidth - 1) : SourceX);
+					const int OldY = Visual ? SourceY : (FlipY ? std::min(SourceY, OldHeight - 1) : SourceY);
 					if(OldX < 0 || OldX >= OldWidth || OldY < 0 || OldY >= OldHeight)
+					{
+						if(Visual)
+							continue;
 						return false;
+					}
 					const size_t SrcOffset = ((size_t)OldY * OldWidth + OldX) * sizeof(CTile);
 					unsigned char *pTile = Out.data() + ((size_t)NewY * NewWidth + NewX) * sizeof(CTile);
 					pTile[0] = OldTiles[SrcOffset];
@@ -505,10 +512,17 @@ namespace
 		{
 			for(int NewX = 0; NewX < NewWidth; NewX++)
 			{
-				const int OldX = FlipX ? std::min(NewWidth - 1 - NewX, OldWidth - 1) : NewX;
-				const int OldY = FlipY ? std::min(NewHeight - 1 - NewY, OldHeight - 1) : NewY;
+				const int SourceX = FlipX ? NewWidth - 1 - NewX : NewX;
+				const int SourceY = FlipY ? NewHeight - 1 - NewY : NewY;
+				const bool Visual = Kind == FLIPTILE_REGULAR;
+				const int OldX = Visual ? SourceX : (FlipX ? std::min(SourceX, OldWidth - 1) : SourceX);
+				const int OldY = Visual ? SourceY : (FlipY ? std::min(SourceY, OldHeight - 1) : SourceY);
 				if(OldX < 0 || OldX >= OldWidth || OldY < 0 || OldY >= OldHeight)
+				{
+					if(Visual)
+						continue;
 					return false;
+				}
 				const unsigned char *pSrc = pOldGrid + ((size_t)OldY * OldWidth + OldX) * TileSize;
 				unsigned char *pDest = Out.data() + ((size_t)NewY * NewWidth + NewX) * TileSize;
 				mem_copy(pDest, pSrc, TileSize);
@@ -833,6 +847,37 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 		if(DataIndex >= 0 && DataIndex < NumData)
 			DataRefCounts[DataIndex]++;
 	};
+	auto NormalizeUnusedTilePhysicsData = [](std::vector<unsigned char> &LayerData, int Version, int TileFlags) {
+		if(Version < 2 || Version > 4)
+			return;
+		static const int s_aFlags[] = {TILESLAYERFLAG_TELE, TILESLAYERFLAG_SPEEDUP, TILESLAYERFLAG_FRONT, TILESLAYERFLAG_SWITCH, TILESLAYERFLAG_TUNE};
+		static const size_t s_aV2Offsets[] = {60, 64, 68, 72, 76};
+		static const size_t s_aV3Offsets[] = {72, 76, 80, 84, 88};
+		const size_t *pOffsets = Version == 2 ? s_aV2Offsets : s_aV3Offsets;
+		for(size_t Index = 0; Index < 5; Index++)
+		{
+			if(TileFlags & s_aFlags[Index])
+				continue;
+			const size_t Offset = pOffsets[Index];
+			if(LayerData.size() >= Offset + sizeof(int))
+				WriteHostI32(LayerData.data() + Offset, -1);
+		}
+	};
+	auto AddTileLayerDataRefs = [&](const std::vector<unsigned char> &LayerData, int Version) {
+		if(LayerData.size() >= 56 + sizeof(int))
+			AddDataRef(ReadHostI32(LayerData.data() + 56));
+		if(Version < 2 || Version > 4)
+			return;
+		static const size_t s_aV2Offsets[] = {60, 64, 68, 72, 76};
+		static const size_t s_aV3Offsets[] = {72, 76, 80, 84, 88};
+		const size_t *pOffsets = Version == 2 ? s_aV2Offsets : s_aV3Offsets;
+		for(size_t Index = 0; Index < 5; Index++)
+		{
+			const size_t Offset = pOffsets[Index];
+			if(LayerData.size() >= Offset + sizeof(int))
+				AddDataRef(ReadHostI32(LayerData.data() + Offset));
+		}
+	};
 	for(const CItem &Item : Items)
 	{
 		const std::vector<unsigned char> &Data = Item.m_Data;
@@ -968,6 +1013,8 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 			}
 			if(Layer.m_ActiveData < 0 || Layer.m_ActiveData >= NumData)
 				return Fail("tile layer references invalid data block");
+			NormalizeUnusedTilePhysicsData(LayerData, Layer.m_TileVersion, TileFlags);
+			AddTileLayerDataRefs(LayerData, Layer.m_TileVersion);
 			Group.m_AlignWidth = std::max(Group.m_AlignWidth, Layer.m_Width);
 			Group.m_AlignHeight = std::max(Group.m_AlignHeight, Layer.m_Height);
 		}
@@ -982,7 +1029,7 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 	{
 		if(Layers[LocalLayerIndex].m_Used)
 			continue;
-		const std::vector<unsigned char> &LayerData = Items[LayersStart + LocalLayerIndex].m_Data;
+		std::vector<unsigned char> &LayerData = Items[LayersStart + LocalLayerIndex].m_Data;
 		if(LayerData.size() < sizeof(CMapItemLayer))
 			continue;
 		const int LayerType = ReadHostI32(LayerData.data() + 4);
@@ -997,21 +1044,8 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 			const int SetPhysics = TileFlags & PhysicsMask;
 			if((SetPhysics & (SetPhysics - 1)) != 0)
 				continue;
-			size_t DataOffset = 0;
-			if(SetPhysics == 0 || (SetPhysics & TILESLAYERFLAG_GAME))
-				DataOffset = 56;
-			else if(SetPhysics & TILESLAYERFLAG_TELE)
-				DataOffset = Version == 2 ? 60 : 72;
-			else if(SetPhysics & TILESLAYERFLAG_SPEEDUP)
-				DataOffset = Version == 2 ? 64 : 76;
-			else if(SetPhysics & TILESLAYERFLAG_FRONT)
-				DataOffset = Version == 2 ? 68 : 80;
-			else if(SetPhysics & TILESLAYERFLAG_SWITCH)
-				DataOffset = Version == 2 ? 72 : 84;
-			else if(SetPhysics & TILESLAYERFLAG_TUNE)
-				DataOffset = Version == 2 ? 76 : 88;
-			if(DataOffset != 0 && LayerData.size() >= DataOffset + sizeof(int))
-				AddDataRef(ReadHostI32(LayerData.data() + DataOffset));
+			NormalizeUnusedTilePhysicsData(LayerData, Version, TileFlags);
+			AddTileLayerDataRefs(LayerData, Version);
 		}
 		else if(LayerType == LAYERTYPE_QUADS || LayerType == LAYERTYPE_SOUNDS || LayerType == LAYERTYPE_SOUNDS_DEPRECATED)
 		{
@@ -1094,7 +1128,6 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 			std::vector<unsigned char> &LayerData = Items[Layer.m_ItemIndex].m_Data;
 			if(Layer.m_Type == LAYERTYPE_TILES)
 			{
-				AddDataRef(Layer.m_ActiveData);
 				const int NewWidth = FlipX ? Group.m_AlignWidth : Layer.m_Width;
 				const int NewHeight = FlipY ? Group.m_AlignHeight : Layer.m_Height;
 				WriteHostI32(LayerData.data() + 16, NewWidth);

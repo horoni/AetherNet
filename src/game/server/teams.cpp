@@ -872,6 +872,7 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 	// TODO:DDRace:btd: this ugly
 	const int ClientId = pPlayer->GetCid();
 	CPlayerData *pData = GameServer()->Score()->PlayerData(ClientId);
+	const bool MapFlipped = Server()->IsMapFlipped();
 
 	char aBuf[128];
 	SetLastTimeCp(pPlayer, -1);
@@ -886,7 +887,7 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 		GameServer()->SendChat(-1, TEAM_ALL, aBuf, -1., CGameContext::FLAG_SIX);
 
 	float Diff = absolute(Time - pData->m_BestTime.value_or(0.0f));
-	const bool UploadRun = g_Config.m_DcRecordsWebhookUrl[0] && !Server()->IsMapFlipped() && !IsPractice(m_Core.Team(ClientId)) && !pPlayer->m_NotEligibleForFinish && !((CConsole *)GameServer()->Console())->Cheated();
+	const bool UploadRun = g_Config.m_DcRecordsWebhookUrl[0] && !MapFlipped && !IsPractice(m_Core.Team(ClientId)) && !pPlayer->m_NotEligibleForFinish && !((CConsole *)GameServer()->Console())->Cheated();
 	if(g_Config.m_DcRecordsWebhookUrl[0])
 	{
 		if(UploadRun)
@@ -901,7 +902,7 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 			Server()->StopRecord(ClientId);
 	}
 
-	if(Time - pData->m_BestTime.value_or(0.0f) < 0)
+	if(!MapFlipped && Time - pData->m_BestTime.value_or(0.0f) < 0)
 	{
 		// new record \o/
 		if(!g_Config.m_DcRecordsWebhookUrl[0])
@@ -921,7 +922,7 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 		else
 			GameServer()->SendChat(-1, TEAM_ALL, aBuf, -1, CGameContext::FLAG_SIX);
 	}
-	else if(pData->m_BestTime.has_value()) // tee has already finished?
+	else if(!MapFlipped && pData->m_BestTime.has_value()) // tee has already finished?
 	{
 		if(!g_Config.m_DcRecordsWebhookUrl[0])
 			Server()->StopRecord(ClientId);
@@ -943,7 +944,7 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 			GameServer()->SendChatTarget(ClientId, aBuf, CGameContext::FLAG_SIX); // this is private, sent only to the tee
 		}
 	}
-	else
+	else if(!MapFlipped)
 	{
 		if(!g_Config.m_DcRecordsWebhookUrl[0])
 		{
@@ -952,10 +953,10 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 		}
 	}
 
-	GameServer()->SendFinish(ClientId, Time, pData->m_BestTime);
+	GameServer()->SendFinish(ClientId, Time, MapFlipped ? std::nullopt : pData->m_BestTime);
 	bool CallSaveScore = g_Config.m_SvSaveWorseScores;
 	bool NeedToSendNewPersonalRecord = false;
-	if(!pData->m_BestTime || Time < pData->m_BestTime)
+	if(!MapFlipped && (!pData->m_BestTime || Time < pData->m_BestTime))
 	{
 		// update the score
 		pData->Set(Time, GetCurrentTimeCp(pPlayer));
@@ -963,7 +964,7 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 		NeedToSendNewPersonalRecord = true;
 	}
 
-	const bool ScoreQueued = CallSaveScore && (g_Config.m_SvNamelessScore || !str_startswith(Server()->ClientName(ClientId), "nameless tee"));
+	const bool ScoreQueued = !MapFlipped && CallSaveScore && (g_Config.m_SvNamelessScore || !str_startswith(Server()->ClientName(ClientId), "nameless tee"));
 	if(ScoreQueued)
 		GameServer()->Score()->SaveScore(ClientId, TimeTicks, pTimestamp,
 			GetCurrentTimeCp(pPlayer), pPlayer->m_NotEligibleForFinish);
@@ -972,7 +973,7 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 
 	bool NeedToSendNewServerRecord = false;
 	// update server best time
-	if(!Server()->IsMapFlipped())
+	if(!MapFlipped)
 	{
 		if(!GameServer()->m_pController->m_CurrentRecord.has_value())
 		{
@@ -1007,15 +1008,15 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 
 	int TTime = (int)Time;
 	std::optional<float> Score = GameServer()->Score()->PlayerData(ClientId)->m_BestTime;
-	if(!Score.has_value() || TTime < Score.value())
+	if(!MapFlipped && (!Score.has_value() || TTime < Score.value()))
 	{
 		Server()->SetClientScore(ClientId, TTime);
 	}
 
 	// <FoxNet
-	if(!Server()->IsMapFlipped())
+	if(!MapFlipped)
 		GameServer()->m_Quests.OnRaceFinish(ClientId);
-	if(pPlayer->Acc()->m_LoggedIn && g_Config.m_SvAccounts && !Server()->IsMapFlipped() && !pPlayer->m_NotEligibleForFinish && !GameServer()->Console()->Cheated())
+	if(pPlayer->Acc()->m_LoggedIn && g_Config.m_SvAccounts && !MapFlipped && !pPlayer->m_NotEligibleForFinish && !GameServer()->Console()->Cheated())
 	{
 		int64_t XP = 0;
 		if(GameServer()->m_MapInfoCache.m_Points > 0)
