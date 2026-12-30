@@ -952,6 +952,11 @@ void CGameTeams::OnFinish(CPlayer *pPlayer, int TimeTicks, const char *pTimestam
 			pData->m_RecordFinishTime = Time;
 		}
 	}
+	else
+	{
+		if(!g_Config.m_DcRecordsWebhookUrl[0])
+			Server()->StopRecord(ClientId);
+	}
 
 	GameServer()->SendFinish(ClientId, Time, MapFlipped ? std::nullopt : pData->m_BestTime);
 	bool CallSaveScore = g_Config.m_SvSaveWorseScores;

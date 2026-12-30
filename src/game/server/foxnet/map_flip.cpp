@@ -1041,9 +1041,6 @@ bool FoxNetFlipMapData(const void *pData, size_t Size, bool FlipX, bool FlipY, v
 			if(Version < 2 || Version > 4)
 				continue;
 			const int TileFlags = ReadHostI32(LayerData.data() + 24);
-			const int SetPhysics = TileFlags & PhysicsMask;
-			if((SetPhysics & (SetPhysics - 1)) != 0)
-				continue;
 			NormalizeUnusedTilePhysicsData(LayerData, Version, TileFlags);
 			AddTileLayerDataRefs(LayerData, Version);
 		}
