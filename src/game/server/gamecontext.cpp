@@ -1296,7 +1296,7 @@ void CGameContext::AbortTeamVoteOnKick(int ClientId)
 
 bool CGameContext::IsMapVote() const
 {
-	return str_find_nocase(m_aVoteCommand, "sv_map ") || str_find_nocase(m_aVoteCommand, "change_map ") || str_find_nocase(m_aVoteCommand, "random_map") || str_find_nocase(m_aVoteCommand, "random_unfinished_map");
+	return str_find_nocase(m_aVoteCommand, "sv_map ") || str_find_nocase(m_aVoteCommand, "change_map ") || str_find_nocase(m_aVoteCommand, "random_map") || str_find_nocase(m_aVoteCommand, "random_unfinished_map") || str_find_nocase(m_aVoteCommand, "flip_map_x") || str_find_nocase(m_aVoteCommand, "flip_map_y");
 }
 // FoxNet>
 
@@ -2693,7 +2693,7 @@ void CGameContext::OnCallVoteNetMessage(const CNetMsg_Cl_CallVote *pMsg, int Cli
 					SendChatTarget(ClientId, "Invalid option");
 					return;
 				}
-				if((str_find(pOption->m_aCommand, "sv_map ") != nullptr || str_find(pOption->m_aCommand, "change_map ") != nullptr || str_find(pOption->m_aCommand, "random_map") != nullptr || str_find(pOption->m_aCommand, "random_unfinished_map") != nullptr) && RateLimitPlayerMapVote(ClientId))
+				if((str_find(pOption->m_aCommand, "sv_map ") != nullptr || str_find(pOption->m_aCommand, "change_map ") != nullptr || str_find(pOption->m_aCommand, "random_map") != nullptr || str_find(pOption->m_aCommand, "random_unfinished_map") != nullptr || str_find(pOption->m_aCommand, "flip_map_x") != nullptr || str_find(pOption->m_aCommand, "flip_map_y") != nullptr) && RateLimitPlayerMapVote(ClientId))
 				{
 					return;
 				}
@@ -2715,7 +2715,7 @@ void CGameContext::OnCallVoteNetMessage(const CNetMsg_Cl_CallVote *pMsg, int Cli
 				// <FoxNet
 				if(m_MapVoteLock)
 				{
-					if(str_startswith(aCmd, "sv_map ") || str_startswith(aCmd, "change_map ") || str_startswith(aCmd, "random_map") || str_startswith(aCmd, "random_unfinished_map"))
+					if(str_startswith(aCmd, "sv_map ") || str_startswith(aCmd, "change_map ") || str_startswith(aCmd, "random_map") || str_startswith(aCmd, "random_unfinished_map") || str_startswith(aCmd, "flip_map_x") || str_startswith(aCmd, "flip_map_y"))
 					{
 						SendChatTarget(ClientId, "Map votes are currently locked");
 						return;
@@ -5450,6 +5450,29 @@ bool CGameContext::MapData(const char *pMapName, bool Sixup, const unsigned char
 	}
 
 	return false;
+}
+
+void CGameContext::UpdateDefaultMapData(const unsigned char *pSixData, unsigned int SixSize, const unsigned char *pSixupData, unsigned int SixupSize)
+{
+	if(m_vMultiMaps.empty() || !m_vMultiMaps[DefaultMapIndex])
+		return;
+	CMultiMaps *pMultiMap = m_vMultiMaps[DefaultMapIndex].get();
+	pMultiMap->FreeMapData();
+
+	auto Copy = [](CMultiMaps::CMapData &Out, const unsigned char *pData, unsigned int Size) {
+		if(!pData || Size == 0)
+			return;
+		unsigned char *pCopy = (unsigned char *)malloc(Size);
+		if(!pCopy)
+			return;
+		mem_copy(pCopy, pData, Size);
+		Out.m_pData = pCopy;
+		Out.m_Size = Size;
+		Out.m_Sha256 = sha256(pCopy, Size);
+		Out.m_Crc = crc32(0, pCopy, Size);
+	};
+	Copy(pMultiMap->m_aMapData[CMultiMaps::MAPDATA_SIX], pSixData, SixSize);
+	Copy(pMultiMap->m_aMapData[CMultiMaps::MAPDATA_SIXUP], pSixupData, SixupSize);
 }
 
 bool CGameContext::OnMapChange(char *pNewMapName, int MapNameSize)

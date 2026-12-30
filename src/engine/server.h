@@ -351,6 +351,10 @@ public:
 	virtual void RedirectClient(int ClientId, int Port) = 0;
 	virtual void ChangeMap(const char *pMap) = 0;
 	virtual void ReloadMap() = 0;
+	// <FoxNet
+	// Toggle the requested axis of the current map and reload it in memory.
+	virtual void FlipMap(bool FlipX, bool FlipY) = 0;
+	// FoxNet>
 
 	virtual void DemoRecorder_HandleAutoStart() = 0;
 
@@ -461,6 +465,8 @@ public:
 	 * no map of that name is loaded. Never read the map file instead, see CMultiMaps for why.
 	 */
 	virtual bool MapData(const char *pMapName, bool Sixup, const unsigned char **ppData, unsigned int *pSize, SHA256_DIGEST *pSha256, unsigned *pCrc) = 0;
+	// Replace the cached bytes of the main map in memory after the server loaded or transformed it.
+	virtual void UpdateDefaultMapData(const unsigned char *pSixData, unsigned int SixSize, const unsigned char *pSixupData, unsigned int SixupSize) = 0;
 	// FoxNet>
 
 	// `pPersistentData` may be null if this is the last time `IGameServer`

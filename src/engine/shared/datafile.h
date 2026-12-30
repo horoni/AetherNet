@@ -36,6 +36,7 @@ class CDataFileReader
 
 	int GetExternalItemType(int InternalType, CUuid *pUuid);
 	int GetInternalItemType(int ExternalType);
+	[[nodiscard]] bool OpenInternal(const char *pFullName, const char *pPath, IOHANDLE File, unsigned char *pOwnedFileData, int64_t FileSize, unsigned Crc, const SHA256_DIGEST &Sha256);
 
 public:
 	~CDataFileReader();
@@ -43,6 +44,7 @@ public:
 
 	[[nodiscard]] bool Open(const char *pFullName, IStorage *pStorage, const char *pPath, int StorageType);
 	[[nodiscard]] bool Open(IStorage *pStorage, const char *pPath, int StorageType);
+	[[nodiscard]] bool OpenFromMemory(const char *pFullName, const char *pPath, const void *pData, size_t Size);
 	void Close();
 	bool IsOpen() const;
 	IOHANDLE File() const;
@@ -57,6 +59,7 @@ public:
 
 	int GetItemSize(int Index) const;
 	void *GetItem(int Index, int *pType = nullptr, int *pId = nullptr, CUuid *pUuid = nullptr);
+	void *GetRawItem(int Index, int *pType = nullptr, int *pId = nullptr);
 	void GetType(int Type, int *pStart, int *pNum);
 	int FindItemIndex(int Type, int Id);
 	void *FindItem(int Type, int Id);
@@ -119,6 +122,7 @@ private:
 	};
 
 	IOHANDLE m_File;
+	bool m_RawItems = false;
 	std::map<uint16_t, CItemTypeInfo, std::less<>> m_ItemTypes; // item types must be sorted in ascending order
 	std::vector<CItemInfo> m_vItems;
 	std::vector<CDataInfo> m_vDatas;
@@ -126,6 +130,7 @@ private:
 
 	int GetTypeFromIndex(int Index) const;
 	int GetExtendedItemTypeIndex(int Type, const CUuid *pUuid);
+	[[nodiscard]] bool FinishInternal(class CDatafileWriterOutput &Output);
 
 public:
 	CDataFileWriter();
@@ -133,6 +138,7 @@ public:
 	{
 		m_File = Other.m_File;
 		Other.m_File = nullptr;
+		m_RawItems = Other.m_RawItems;
 		m_ItemTypes = std::move(Other.m_ItemTypes);
 		m_vItems = std::move(Other.m_vItems);
 		m_vDatas = std::move(Other.m_vDatas);
@@ -142,10 +148,12 @@ public:
 
 	[[nodiscard]] bool Open(class IStorage *pStorage, const char *pFilename, int StorageType = IStorage::TYPE_SAVE);
 	int AddItem(int Type, int Id, size_t Size, const void *pData, const CUuid *pUuid = nullptr);
+	int AddRawItem(int Type, int Id, size_t Size, const void *pData);
 	int AddData(size_t Size, const void *pData, ECompressionLevel CompressionLevel = COMPRESSION_DEFAULT);
 	int AddDataSwapped(size_t Size, const void *pData);
 	int AddDataString(const char *pStr);
 	void Finish();
+	[[nodiscard]] void *FinishToMemory(size_t *pSize);
 };
 
 #endif

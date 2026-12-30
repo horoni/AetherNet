@@ -131,6 +131,7 @@ class CDatafile
 {
 public:
 	IOHANDLE m_File;
+	unsigned char *m_pOwnedFileData;
 	char m_aFullName[IO_MAX_PATH_LENGTH];
 	const char *m_pBaseName;
 	char m_aPath[IO_MAX_PATH_LENGTH];
@@ -146,6 +147,20 @@ public:
 	CDatafileItem **m_ppOverriddenItems;
 	int *m_pDataSizes;
 	char *m_pData;
+
+	bool ReadFileData(int64_t Offset, void *pDst, unsigned Size) const
+	{
+		if(m_File)
+		{
+			if(io_seek(m_File, Offset, EIoSeekOrigin::START) != 0)
+				return false;
+			return io_read(m_File, pDst, Size) == Size;
+		}
+		if(m_pOwnedFileData == nullptr || Offset < 0 || (uint64_t)Offset + Size > m_FileSize)
+			return false;
+		mem_copy(pDst, m_pOwnedFileData + Offset, Size);
+		return true;
+	}
 
 	int GetFileDataSize(int Index) const
 	{
@@ -231,9 +246,9 @@ public:
 				return nullptr;
 			}
 			unsigned ActualDataSize = 0;
-			if(io_seek(m_File, m_DataStartOffset + m_Info.m_pDataOffsets[Index], EIoSeekOrigin::START) == 0)
+			if(ReadFileData((int64_t)m_DataStartOffset + m_Info.m_pDataOffsets[Index], pCompressedData, DataSize))
 			{
-				ActualDataSize = io_read(m_File, pCompressedData, DataSize);
+				ActualDataSize = DataSize;
 			}
 			if(DataSize != ActualDataSize)
 			{
@@ -277,9 +292,9 @@ public:
 				return nullptr;
 			}
 			unsigned ActualDataSize = 0;
-			if(io_seek(m_File, m_DataStartOffset + m_Info.m_pDataOffsets[Index], EIoSeekOrigin::START) == 0)
+			if(ReadFileData((int64_t)m_DataStartOffset + m_Info.m_pDataOffsets[Index], m_ppDataPtrs[Index], DataSize))
 			{
-				ActualDataSize = io_read(m_File, m_ppDataPtrs[Index], DataSize);
+				ActualDataSize = DataSize;
 			}
 			if(DataSize != ActualDataSize)
 			{
@@ -506,6 +521,214 @@ CDataFileReader &CDataFileReader::operator=(CDataFileReader &&Other)
 	return *this;
 }
 
+bool CDataFileReader::OpenInternal(const char *pFullName, const char *pPath, IOHANDLE File, unsigned char *pOwnedFileData, int64_t FileSize, unsigned Crc, const SHA256_DIGEST &Sha256)
+{
+	dbg_assert(m_pDataFile == nullptr, "File already open");
+
+	auto Fail = [&]() {
+		if(File)
+			io_close(File);
+		free(pOwnedFileData);
+		return false;
+	};
+
+	if(FileSize < (int64_t)sizeof(CDatafileHeader) || FileSize > (int64_t)std::numeric_limits<unsigned>::max())
+	{
+		log_error("datafile", "invalid file size. size=%" PRId64, FileSize);
+		return Fail();
+	}
+
+	auto ReadData = [&](int64_t Offset, void *pDst, size_t Size) -> bool {
+		if(Size == 0)
+			return true;
+		if(File)
+		{
+			if(io_seek(File, Offset, EIoSeekOrigin::START) != 0)
+				return false;
+			return io_read(File, pDst, Size) == Size;
+		}
+		if(pOwnedFileData == nullptr || Offset < 0 || Offset > FileSize || Size > (uint64_t)(FileSize - Offset))
+			return false;
+		mem_copy(pDst, pOwnedFileData + Offset, Size);
+		return true;
+	};
+
+	// read header
+	CDatafileHeader Header;
+	if(!ReadData(0, &Header, sizeof(Header)))
+	{
+		log_error("datafile", "could not read file header. file truncated or not a datafile.");
+		return Fail();
+	}
+
+	// check header magic
+	if((Header.m_aId[0] != 'A' || Header.m_aId[1] != 'T' || Header.m_aId[2] != 'A' || Header.m_aId[3] != 'D') &&
+		(Header.m_aId[0] != 'D' || Header.m_aId[1] != 'A' || Header.m_aId[2] != 'T' || Header.m_aId[3] != 'A'))
+	{
+		log_error("datafile", "wrong header magic. magic=%x%x%x%x", Header.m_aId[0], Header.m_aId[1], Header.m_aId[2], Header.m_aId[3]);
+		return Fail();
+	}
+
+	SwapEndianInPlace(&Header);
+
+	// check header version
+	if(Header.m_Version != 3 && Header.m_Version != 4)
+	{
+		log_error("datafile", "unsupported header version. version=%d", Header.m_Version);
+		return Fail();
+	}
+
+	// validate header information
+	if(Header.m_NumItemTypes < 0 ||
+		Header.m_NumItemTypes > MAX_ITEM_TYPE + 1 ||
+		Header.m_NumItems < 0 ||
+		Header.m_NumRawData < 0 ||
+		Header.m_ItemSize < 0 ||
+		Header.m_ItemSize % sizeof(int) != 0 ||
+		Header.m_DataSize < 0)
+	{
+		log_error("datafile", "invalid header information. num_types=%d num_items=%d num_data=%d item_size=%d data_size=%d",
+			Header.m_NumItemTypes, Header.m_NumItems, Header.m_NumRawData, Header.m_ItemSize, Header.m_DataSize);
+		return Fail();
+	}
+
+	// calculate and validate sizes
+	int64_t Size = 0;
+	Size += (int64_t)Header.m_NumItemTypes * sizeof(CDatafileItemType);
+	Size += (int64_t)Header.m_NumItems * sizeof(int);
+	Size += (int64_t)Header.m_NumRawData * sizeof(int);
+	int64_t SizeFix = 0;
+	if(Header.m_Version == 4) // v4 has uncompressed data sizes as well
+	{
+		// The size of the uncompressed data sizes was not included in
+		// Header.m_Size and Header.m_Swaplen of version 4 maps prior
+		// to commit 3dd1ea0d8f6cb442ac41bd223279f41d1ed1b2bb. We also
+		// support loading maps created prior to this commit by fixing
+		// the sizes transparently when loading.
+		SizeFix = (int64_t)Header.m_NumRawData * sizeof(int);
+		Size += SizeFix;
+	}
+	Size += Header.m_ItemSize;
+
+	if((int64_t)sizeof(Header) + Size + (int64_t)Header.m_DataSize != FileSize)
+	{
+		log_error("datafile", "invalid header data size or truncated file. data_size=%d file_size=%" PRId64, Header.m_DataSize, FileSize);
+		return Fail();
+	}
+
+	const int64_t HeaderFileSize = (int64_t)Header.m_Size + Header.SizeOffset();
+	if(HeaderFileSize != FileSize)
+	{
+		if(SizeFix != 0 && HeaderFileSize + SizeFix == FileSize)
+		{
+			log_warn("datafile", "fixing invalid header size. size=%d fix=+%" PRId64, Header.m_Size, SizeFix);
+			Header.m_Size += SizeFix;
+		}
+		else
+		{
+			log_error("datafile", "invalid header size or truncated file. size=%" PRId64 " actual=%" PRId64, HeaderFileSize, FileSize);
+			return Fail();
+		}
+	}
+
+	const int64_t HeaderSwaplen = (int64_t)Header.m_Swaplen + Header.SizeOffset();
+	const int64_t FileSizeSwaplen = FileSize - Header.m_DataSize;
+	if(HeaderSwaplen != FileSizeSwaplen)
+	{
+		if(Header.m_Swaplen % sizeof(int) == 0 && SizeFix != 0 && HeaderSwaplen + SizeFix == FileSizeSwaplen)
+		{
+			log_warn("datafile", "fixing invalid header swaplen. swaplen=%d fix=+%" PRId64, Header.m_Swaplen, SizeFix);
+			Header.m_Swaplen += SizeFix;
+		}
+		else
+		{
+			log_error("datafile", "invalid header swaplen or truncated file. swaplen=%" PRId64 " actual=%" PRId64, HeaderSwaplen, FileSizeSwaplen);
+			return Fail();
+		}
+	}
+
+	constexpr int64_t MaxAllocSize = (int64_t)2 * 1024 * 1024 * 1024;
+	int64_t AllocSize = Size;
+	AllocSize += sizeof(CDatafile); // add space for info structure
+	AllocSize += (int64_t)Header.m_NumRawData * sizeof(void *); // add space for data pointers
+	AllocSize += (int64_t)Header.m_NumRawData * sizeof(CDataProcessorWrapper *); // add space for data interceptors
+	AllocSize += (int64_t)Header.m_NumItems * sizeof(CDatafileItem *); // add space for item overrides
+	AllocSize += (int64_t)Header.m_NumRawData * sizeof(int); // add space for data sizes
+	if(AllocSize > MaxAllocSize)
+	{
+		log_error("datafile", "file too large. alloc_size=%" PRId64 " max=%" PRId64, AllocSize, MaxAllocSize);
+		return Fail();
+	}
+
+	CDatafile *pTmpDataFile = static_cast<CDatafile *>(malloc(AllocSize));
+	if(pTmpDataFile == nullptr)
+	{
+		log_error("datafile", "out of memory. could not allocate memory for datafile. alloc_size=%" PRId64, AllocSize);
+		return Fail();
+	}
+	pTmpDataFile->m_Header = Header;
+	pTmpDataFile->m_DataStartOffset = sizeof(CDatafileHeader) + Size;
+	pTmpDataFile->m_ppDataPtrs = (void **)(pTmpDataFile + 1);
+	pTmpDataFile->m_ppDataProcessors = (CDataProcessorWrapper **)(pTmpDataFile->m_ppDataPtrs + Header.m_NumRawData);
+	pTmpDataFile->m_ppOverriddenItems = (CDatafileItem **)(pTmpDataFile->m_ppDataProcessors + Header.m_NumRawData);
+	pTmpDataFile->m_pDataSizes = (int *)(pTmpDataFile->m_ppOverriddenItems + Header.m_NumItems);
+	pTmpDataFile->m_pData = (char *)(pTmpDataFile->m_pDataSizes + Header.m_NumRawData);
+	pTmpDataFile->m_File = nullptr;
+	pTmpDataFile->m_pOwnedFileData = nullptr;
+	str_copy(pTmpDataFile->m_aFullName, pFullName);
+	pTmpDataFile->m_pBaseName = fs_filename(pTmpDataFile->m_aFullName);
+	str_copy(pTmpDataFile->m_aPath, pPath);
+	pTmpDataFile->m_FileSize = FileSize;
+	pTmpDataFile->m_Sha256 = Sha256;
+	pTmpDataFile->m_Crc = Crc;
+
+	// clear the data pointers and sizes
+	mem_zero(pTmpDataFile->m_ppDataPtrs, Header.m_NumRawData * sizeof(void *));
+	mem_zero(pTmpDataFile->m_ppDataProcessors, Header.m_NumRawData * sizeof(CDataProcessorWrapper *));
+	mem_zero(pTmpDataFile->m_ppOverriddenItems, Header.m_NumItems * sizeof(CDatafileItem *));
+	mem_zero(pTmpDataFile->m_pDataSizes, Header.m_NumRawData * sizeof(int));
+
+	// read types, offsets, sizes and item data
+	if(!ReadData(sizeof(Header), pTmpDataFile->m_pData, Size))
+	{
+		free(pTmpDataFile);
+		log_error("datafile", "truncation error. could not read all item data. wanted=%" PRId64, Size);
+		return Fail();
+	}
+
+	// The swap len also includes the size of the header (without the size offset), but the header was already swapped above.
+	const int64_t DataSwapLen = pTmpDataFile->m_Header.m_Swaplen - (int)(sizeof(Header) - Header.SizeOffset());
+	dbg_assert(DataSwapLen == Size, "Swap len and file size mismatch");
+	SwapEndianInPlace(pTmpDataFile->m_pData, DataSwapLen);
+
+	pTmpDataFile->m_Info.m_pItemTypes = (CDatafileItemType *)pTmpDataFile->m_pData;
+	pTmpDataFile->m_Info.m_pItemOffsets = (int *)&pTmpDataFile->m_Info.m_pItemTypes[pTmpDataFile->m_Header.m_NumItemTypes];
+	pTmpDataFile->m_Info.m_pDataOffsets = &pTmpDataFile->m_Info.m_pItemOffsets[pTmpDataFile->m_Header.m_NumItems];
+	if(pTmpDataFile->m_Header.m_Version == 4) // v4 has uncompressed data sizes as well
+	{
+		pTmpDataFile->m_Info.m_pDataSizes = &pTmpDataFile->m_Info.m_pDataOffsets[pTmpDataFile->m_Header.m_NumRawData];
+		pTmpDataFile->m_Info.m_pItemStart = (char *)&pTmpDataFile->m_Info.m_pDataSizes[pTmpDataFile->m_Header.m_NumRawData];
+	}
+	else
+	{
+		pTmpDataFile->m_Info.m_pDataSizes = nullptr;
+		pTmpDataFile->m_Info.m_pItemStart = (char *)&pTmpDataFile->m_Info.m_pDataOffsets[pTmpDataFile->m_Header.m_NumRawData];
+	}
+
+	if(!pTmpDataFile->Validate())
+	{
+		free(pTmpDataFile);
+		return Fail();
+	}
+
+	pTmpDataFile->m_File = File;
+	pTmpDataFile->m_pOwnedFileData = pOwnedFileData;
+	m_pDataFile = pTmpDataFile;
+	log_trace("datafile", "loading done. name='%s' path='%s'", pFullName, pPath);
+
+	return true;
+}
+
 bool CDataFileReader::Open(const char *pFullName, IStorage *pStorage, const char *pPath, int StorageType)
 {
 	dbg_assert(m_pDataFile == nullptr, "File already open");
@@ -545,189 +768,30 @@ bool CDataFileReader::Open(const char *pFullName, IStorage *pStorage, const char
 		}
 	}
 
-	// read header
-	CDatafileHeader Header;
-	if(io_read(File, &Header, sizeof(Header)) != sizeof(Header))
+	return OpenInternal(pFullName, pPath, File, nullptr, FileSize, Crc, Sha256);
+}
+
+bool CDataFileReader::OpenFromMemory(const char *pFullName, const char *pPath, const void *pData, size_t Size)
+{
+	dbg_assert(m_pDataFile == nullptr, "File already open");
+
+	if(pData == nullptr || Size == 0 || Size > (size_t)std::numeric_limits<unsigned>::max())
 	{
-		io_close(File);
-		log_error("datafile", "could not read file header. file truncated or not a datafile.");
+		log_error("datafile", "invalid memory datafile. size=%" PRIzu, Size);
 		return false;
 	}
 
-	// check header magic
-	if((Header.m_aId[0] != 'A' || Header.m_aId[1] != 'T' || Header.m_aId[2] != 'A' || Header.m_aId[3] != 'D') &&
-		(Header.m_aId[0] != 'D' || Header.m_aId[1] != 'A' || Header.m_aId[2] != 'T' || Header.m_aId[3] != 'A'))
+	unsigned char *pCopy = static_cast<unsigned char *>(malloc(Size));
+	if(pCopy == nullptr)
 	{
-		io_close(File);
-		log_error("datafile", "wrong header magic. magic=%x%x%x%x", Header.m_aId[0], Header.m_aId[1], Header.m_aId[2], Header.m_aId[3]);
+		log_error("datafile", "out of memory. could not copy memory datafile. size=%" PRIzu, Size);
 		return false;
 	}
+	mem_copy(pCopy, pData, Size);
 
-	SwapEndianInPlace(&Header);
-
-	// check header version
-	if(Header.m_Version != 3 && Header.m_Version != 4)
-	{
-		io_close(File);
-		log_error("datafile", "unsupported header version. version=%d", Header.m_Version);
-		return false;
-	}
-
-	// validate header information
-	if(Header.m_NumItemTypes < 0 ||
-		Header.m_NumItemTypes > MAX_ITEM_TYPE + 1 ||
-		Header.m_NumItems < 0 ||
-		Header.m_NumRawData < 0 ||
-		Header.m_ItemSize < 0 ||
-		Header.m_ItemSize % sizeof(int) != 0 ||
-		Header.m_DataSize < 0)
-	{
-		io_close(File);
-		log_error("datafile", "invalid header information. num_types=%d num_items=%d num_data=%d item_size=%d data_size=%d",
-			Header.m_NumItemTypes, Header.m_NumItems, Header.m_NumRawData, Header.m_ItemSize, Header.m_DataSize);
-		return false;
-	}
-
-	// calculate and validate sizes
-	int64_t Size = 0;
-	Size += (int64_t)Header.m_NumItemTypes * sizeof(CDatafileItemType);
-	Size += (int64_t)Header.m_NumItems * sizeof(int);
-	Size += (int64_t)Header.m_NumRawData * sizeof(int);
-	int64_t SizeFix = 0;
-	if(Header.m_Version == 4) // v4 has uncompressed data sizes as well
-	{
-		// The size of the uncompressed data sizes was not included in
-		// Header.m_Size and Header.m_Swaplen of version 4 maps prior
-		// to commit 3dd1ea0d8f6cb442ac41bd223279f41d1ed1b2bb. We also
-		// support loading maps created prior to this commit by fixing
-		// the sizes transparently when loading.
-		SizeFix = (int64_t)Header.m_NumRawData * sizeof(int);
-		Size += SizeFix;
-	}
-	Size += Header.m_ItemSize;
-
-	if((int64_t)sizeof(Header) + Size + (int64_t)Header.m_DataSize != FileSize)
-	{
-		io_close(File);
-		log_error("datafile", "invalid header data size or truncated file. data_size=%d file_size=%" PRId64, Header.m_DataSize, FileSize);
-		return false;
-	}
-
-	const int64_t HeaderFileSize = (int64_t)Header.m_Size + Header.SizeOffset();
-	if(HeaderFileSize != FileSize)
-	{
-		if(SizeFix != 0 && HeaderFileSize + SizeFix == FileSize)
-		{
-			log_warn("datafile", "fixing invalid header size. size=%d fix=+%" PRId64, Header.m_Size, SizeFix);
-			Header.m_Size += SizeFix;
-		}
-		else
-		{
-			io_close(File);
-			log_error("datafile", "invalid header size or truncated file. size=%" PRId64 " actual=%" PRId64, HeaderFileSize, FileSize);
-			return false;
-		}
-	}
-
-	const int64_t HeaderSwaplen = (int64_t)Header.m_Swaplen + Header.SizeOffset();
-	const int64_t FileSizeSwaplen = FileSize - Header.m_DataSize;
-	if(HeaderSwaplen != FileSizeSwaplen)
-	{
-		if(Header.m_Swaplen % sizeof(int) == 0 && SizeFix != 0 && HeaderSwaplen + SizeFix == FileSizeSwaplen)
-		{
-			log_warn("datafile", "fixing invalid header swaplen. swaplen=%d fix=+%" PRId64, Header.m_Swaplen, SizeFix);
-			Header.m_Swaplen += SizeFix;
-		}
-		else
-		{
-			io_close(File);
-			log_error("datafile", "invalid header swaplen or truncated file. swaplen=%" PRId64 " actual=%" PRId64, HeaderSwaplen, FileSizeSwaplen);
-			return false;
-		}
-	}
-
-	constexpr int64_t MaxAllocSize = (int64_t)2 * 1024 * 1024 * 1024;
-	int64_t AllocSize = Size;
-	AllocSize += sizeof(CDatafile); // add space for info structure
-	AllocSize += (int64_t)Header.m_NumRawData * sizeof(void *); // add space for data pointers
-	AllocSize += (int64_t)Header.m_NumRawData * sizeof(CDataProcessorWrapper *); // add space for data interceptors
-	AllocSize += (int64_t)Header.m_NumItems * sizeof(CDatafileItem *); // add space for item overrides
-	AllocSize += (int64_t)Header.m_NumRawData * sizeof(int); // add space for data sizes
-	if(AllocSize > MaxAllocSize)
-	{
-		io_close(File);
-		log_error("datafile", "file too large. alloc_size=%" PRId64 " max=%" PRId64, AllocSize, MaxAllocSize);
-		return false;
-	}
-
-	CDatafile *pTmpDataFile = static_cast<CDatafile *>(malloc(AllocSize));
-	if(pTmpDataFile == nullptr)
-	{
-		io_close(File);
-		log_error("datafile", "out of memory. could not allocate memory for datafile. alloc_size=%" PRId64, AllocSize);
-		return false;
-	}
-	pTmpDataFile->m_Header = Header;
-	pTmpDataFile->m_DataStartOffset = sizeof(CDatafileHeader) + Size;
-	pTmpDataFile->m_ppDataPtrs = (void **)(pTmpDataFile + 1);
-	pTmpDataFile->m_ppDataProcessors = (CDataProcessorWrapper **)(pTmpDataFile->m_ppDataPtrs + Header.m_NumRawData);
-	pTmpDataFile->m_ppOverriddenItems = (CDatafileItem **)(pTmpDataFile->m_ppDataProcessors + Header.m_NumRawData);
-	pTmpDataFile->m_pDataSizes = (int *)(pTmpDataFile->m_ppOverriddenItems + Header.m_NumItems);
-	pTmpDataFile->m_pData = (char *)(pTmpDataFile->m_pDataSizes + Header.m_NumRawData);
-	pTmpDataFile->m_File = File;
-	str_copy(pTmpDataFile->m_aFullName, pFullName);
-	pTmpDataFile->m_pBaseName = fs_filename(pTmpDataFile->m_aFullName);
-	str_copy(pTmpDataFile->m_aPath, pPath);
-	pTmpDataFile->m_FileSize = FileSize;
-	pTmpDataFile->m_Sha256 = Sha256;
-	pTmpDataFile->m_Crc = Crc;
-
-	// clear the data pointers and sizes
-	mem_zero(pTmpDataFile->m_ppDataPtrs, Header.m_NumRawData * sizeof(void *));
-	mem_zero(pTmpDataFile->m_ppDataProcessors, Header.m_NumRawData * sizeof(CDataProcessorWrapper *));
-	mem_zero(pTmpDataFile->m_ppOverriddenItems, Header.m_NumItems * sizeof(CDatafileItem *));
-	mem_zero(pTmpDataFile->m_pDataSizes, Header.m_NumRawData * sizeof(int));
-
-	// read types, offsets, sizes and item data
-	const unsigned ReadSize = io_read(pTmpDataFile->m_File, pTmpDataFile->m_pData, Size);
-	if((int64_t)ReadSize != Size)
-	{
-		io_close(pTmpDataFile->m_File);
-		free(pTmpDataFile);
-		log_error("datafile", "truncation error. could not read all item data. wanted=%" PRId64 " got=%d", Size, ReadSize);
-		return false;
-	}
-
-	// The swap len also includes the size of the header (without the size offset), but the header was already swapped above.
-	const int64_t DataSwapLen = pTmpDataFile->m_Header.m_Swaplen - (int)(sizeof(Header) - Header.SizeOffset());
-	dbg_assert(DataSwapLen == Size, "Swap len and file size mismatch");
-	SwapEndianInPlace(pTmpDataFile->m_pData, DataSwapLen);
-
-	pTmpDataFile->m_Info.m_pItemTypes = (CDatafileItemType *)pTmpDataFile->m_pData;
-	pTmpDataFile->m_Info.m_pItemOffsets = (int *)&pTmpDataFile->m_Info.m_pItemTypes[pTmpDataFile->m_Header.m_NumItemTypes];
-	pTmpDataFile->m_Info.m_pDataOffsets = &pTmpDataFile->m_Info.m_pItemOffsets[pTmpDataFile->m_Header.m_NumItems];
-	if(pTmpDataFile->m_Header.m_Version == 4) // v4 has uncompressed data sizes as well
-	{
-		pTmpDataFile->m_Info.m_pDataSizes = &pTmpDataFile->m_Info.m_pDataOffsets[pTmpDataFile->m_Header.m_NumRawData];
-		pTmpDataFile->m_Info.m_pItemStart = (char *)&pTmpDataFile->m_Info.m_pDataSizes[pTmpDataFile->m_Header.m_NumRawData];
-	}
-	else
-	{
-		pTmpDataFile->m_Info.m_pDataSizes = nullptr;
-		pTmpDataFile->m_Info.m_pItemStart = (char *)&pTmpDataFile->m_Info.m_pDataOffsets[pTmpDataFile->m_Header.m_NumRawData];
-	}
-
-	if(!pTmpDataFile->Validate())
-	{
-		io_close(pTmpDataFile->m_File);
-		free(pTmpDataFile);
-		return false;
-	}
-
-	m_pDataFile = pTmpDataFile;
-	log_trace("datafile", "loading done. name='%s' path='%s'", pFullName, pPath);
-
-	return true;
+	const unsigned Crc = crc32(0, pCopy, Size);
+	const SHA256_DIGEST Sha256 = sha256(pCopy, Size);
+	return OpenInternal(pFullName, pPath, nullptr, pCopy, (int64_t)Size, Crc, Sha256);
 }
 
 bool CDataFileReader::Open(IStorage *pStorage, const char *pPath, int StorageType)
@@ -755,7 +819,9 @@ void CDataFileReader::Close()
 		free(m_pDataFile->m_ppOverriddenItems[i]);
 	}
 
-	io_close(m_pDataFile->m_File);
+	if(m_pDataFile->m_File)
+		io_close(m_pDataFile->m_File);
+	free(m_pDataFile->m_pOwnedFileData);
 	free(m_pDataFile);
 	m_pDataFile = nullptr;
 }
@@ -767,8 +833,8 @@ bool CDataFileReader::IsOpen() const
 
 IOHANDLE CDataFileReader::File() const
 {
-	dbg_assert(m_pDataFile != nullptr, "File not open");
-
+	if(!m_pDataFile)
+		return nullptr;
 	return m_pDataFile->m_File;
 }
 
@@ -918,6 +984,22 @@ void *CDataFileReader::GetItem(int Index, int *pType, int *pId, CUuid *pUuid)
 	if(pType)
 	{
 		*pType = ExternalType;
+	}
+	if(pId)
+	{
+		*pId = pItem->Id();
+	}
+	return static_cast<void *>(pItem + 1);
+}
+
+void *CDataFileReader::GetRawItem(int Index, int *pType, int *pId)
+{
+	dbg_assert(m_pDataFile != nullptr, "File not open");
+
+	CDatafileItem *pItem = m_pDataFile->GetItem(Index);
+	if(pType)
+	{
+		*pType = pItem->Type();
 	}
 	if(pId)
 	{
@@ -1107,6 +1189,7 @@ int CDataFileWriter::GetExtendedItemTypeIndex(int Type, const CUuid *pUuid)
 
 int CDataFileWriter::AddItem(int Type, int Id, size_t Size, const void *pData, const CUuid *pUuid)
 {
+	dbg_assert(!m_RawItems, "Cannot mix raw and regular items");
 	dbg_assert((Type >= 0 && Type <= MAX_ITEM_TYPE) || Type >= OFFSET_UUID || (Type == -1 && pUuid != nullptr), "Invalid Type: %d", Type);
 	dbg_assert(Id >= 0 && Id <= MAX_ITEM_ID, "Invalid Id: %d", Id);
 	dbg_assert(Size == 0 || pData != nullptr, "Data missing"); // Items without data are allowed
@@ -1157,22 +1240,94 @@ int CDataFileWriter::AddItem(int Type, int Id, size_t Size, const void *pData, c
 	return NumItems;
 }
 
+int CDataFileWriter::AddRawItem(int Type, int Id, size_t Size, const void *pData)
+{
+	dbg_assert(m_ItemTypes.empty(), "Cannot mix raw and regular items");
+	dbg_assert(Type >= 0 && Type <= MAX_ITEM_TYPE, "Invalid Type: %d", Type);
+	dbg_assert(Id >= 0 && Id <= MAX_ITEM_ID, "Invalid Id: %d", Id);
+	dbg_assert(Size == 0 || pData != nullptr, "Data missing"); // Items without data are allowed
+	dbg_assert(Size <= (size_t)std::numeric_limits<int>::max(), "Data too large");
+	dbg_assert(Size % sizeof(int) == 0, "Invalid data boundary");
+	dbg_assert(m_vItems.size() < (size_t)std::numeric_limits<int>::max(), "Too many items");
+
+	if(Type < 0 || Type > MAX_ITEM_TYPE || Id < 0 || Id > MAX_ITEM_ID ||
+		Size > (size_t)std::numeric_limits<int>::max() || Size % sizeof(int) != 0 ||
+		m_vItems.size() >= (size_t)std::numeric_limits<int>::max() || (Size > 0 && pData == nullptr))
+	{
+		log_error("datafile", "invalid raw item. type=%d id=%d size=%" PRIzu, Type, Id, Size);
+		return -1;
+	}
+
+	void *pCopy = nullptr;
+	if(Size > 0)
+	{
+		pCopy = malloc(Size);
+		if(pCopy == nullptr)
+		{
+			log_error("datafile", "out of memory. could not allocate raw item. size=%" PRIzu, Size);
+			return -1;
+		}
+		mem_copy(pCopy, pData, Size);
+	}
+
+	try
+	{
+		m_RawItems = true;
+		const int NumItems = m_vItems.size();
+		m_vItems.emplace_back();
+		CItemInfo &Info = m_vItems.back();
+		Info.m_Type = Type;
+		Info.m_Id = Id;
+		Info.m_Size = Size;
+		Info.m_Next = -1;
+		Info.m_Prev = -1;
+		Info.m_pData = pCopy;
+		return NumItems;
+	}
+	catch(...)
+	{
+		free(pCopy);
+		throw;
+	}
+}
+
 int CDataFileWriter::AddData(size_t Size, const void *pData, ECompressionLevel CompressionLevel)
 {
 	dbg_assert(Size > 0 && pData != nullptr, "Data missing");
 	dbg_assert(Size <= (size_t)std::numeric_limits<int>::max(), "Data too large");
 	dbg_assert(m_vDatas.size() < (size_t)std::numeric_limits<int>::max(), "Too many data");
 
-	CDataInfo Info;
-	Info.m_pUncompressedData = malloc(Size);
-	mem_copy(Info.m_pUncompressedData, pData, Size);
-	Info.m_UncompressedSize = Size;
-	Info.m_pCompressedData = nullptr;
-	Info.m_CompressedSize = 0;
-	Info.m_CompressionLevel = CompressionLevel;
-	m_vDatas.emplace_back(Info);
+	if(Size == 0 || pData == nullptr || Size > (size_t)std::numeric_limits<int>::max() ||
+		m_vDatas.size() >= (size_t)std::numeric_limits<int>::max())
+	{
+		log_error("datafile", "invalid data block. size=%" PRIzu, Size);
+		return -1;
+	}
 
-	return m_vDatas.size() - 1;
+	void *pCopy = malloc(Size);
+	if(pCopy == nullptr)
+	{
+		log_error("datafile", "out of memory. could not allocate data block. size=%" PRIzu, Size);
+		return -1;
+	}
+	mem_copy(pCopy, pData, Size);
+
+	try
+	{
+		CDataInfo Info;
+		Info.m_pUncompressedData = pCopy;
+		Info.m_UncompressedSize = Size;
+		Info.m_pCompressedData = nullptr;
+		Info.m_CompressedSize = 0;
+		Info.m_CompressionLevel = CompressionLevel;
+		m_vDatas.emplace_back(Info);
+		return m_vDatas.size() - 1;
+	}
+	catch(...)
+	{
+		free(pCopy);
+		throw;
+	}
 }
 
 int CDataFileWriter::AddDataSwapped(size_t Size, const void *pData)
@@ -1218,22 +1373,97 @@ static int CompressionLevelToZlib(CDataFileWriter::ECompressionLevel Compression
 	}
 }
 
-void CDataFileWriter::Finish()
+class CDatafileWriterOutput
 {
-	dbg_assert((bool)m_File, "File not open");
+public:
+	virtual ~CDatafileWriterOutput() = default;
+	virtual void Write(const void *pData, size_t Size) = 0;
+};
 
+class CDatafileWriterFileOutput : public CDatafileWriterOutput
+{
+	IOHANDLE m_File;
+
+public:
+	CDatafileWriterFileOutput(IOHANDLE File) :
+		m_File(File) {}
+
+	void Write(const void *pData, size_t Size) override
+	{
+		io_write(m_File, pData, Size);
+	}
+};
+
+class CDatafileWriterMemoryOutput : public CDatafileWriterOutput
+{
+public:
+	std::vector<unsigned char> m_vData;
+
+	void Write(const void *pData, size_t Size) override
+	{
+		const unsigned char *pBytes = static_cast<const unsigned char *>(pData);
+		m_vData.insert(m_vData.end(), pBytes, pBytes + Size);
+	}
+};
+
+bool CDataFileWriter::FinishInternal(CDatafileWriterOutput &Output)
+{
 	// Compress data. This takes the majority of the time when saving a datafile,
 	// so it's delayed until the end so it can be off-loaded to another thread.
 	for(CDataInfo &DataInfo : m_vDatas)
 	{
 		unsigned long CompressedSize = compressBound(DataInfo.m_UncompressedSize);
 		DataInfo.m_pCompressedData = malloc(CompressedSize);
+		if(DataInfo.m_pCompressedData == nullptr)
+		{
+			log_error("datafile", "out of memory. could not allocate compressed data. size=%lu", CompressedSize);
+			return false;
+		}
 		const int Result = compress2(static_cast<Bytef *>(DataInfo.m_pCompressedData), &CompressedSize, static_cast<Bytef *>(DataInfo.m_pUncompressedData), DataInfo.m_UncompressedSize, CompressionLevelToZlib(DataInfo.m_CompressionLevel));
 		DataInfo.m_CompressedSize = CompressedSize;
 		free(DataInfo.m_pUncompressedData);
 		DataInfo.m_pUncompressedData = nullptr;
 		dbg_assert(Result == Z_OK, "datafile zlib compression failed with error %d", Result);
 	}
+
+	class CTypeEntry
+	{
+	public:
+		int m_Type;
+		int m_Start;
+		int m_Num;
+	};
+	std::vector<CTypeEntry> vTypes;
+	std::vector<int> vOrder;
+
+	if(m_RawItems)
+	{
+		// Raw items are emitted in insertion order. Valid datafiles group all
+		// items of a type together, so derive the type entries from runs.
+		for(size_t i = 0; i < m_vItems.size();)
+		{
+			size_t j = i + 1;
+			while(j < m_vItems.size() && m_vItems[j].m_Type == m_vItems[i].m_Type)
+				j++;
+			vTypes.push_back({m_vItems[i].m_Type, (int)i, (int)(j - i)});
+			for(size_t k = i; k < j; k++)
+				vOrder.push_back((int)k);
+			i = j;
+		}
+	}
+	else
+	{
+		int ItemCount = 0;
+		for(const auto &[Type, ItemType] : m_ItemTypes)
+		{
+			dbg_assert(ItemType.m_Num > 0, "Invalid ItemType.m_Num: %d", ItemType.m_Num);
+			vTypes.push_back({Type, ItemCount, ItemType.m_Num});
+			for(int ItemIndex = ItemType.m_First; ItemIndex != -1; ItemIndex = m_vItems[ItemIndex].m_Next)
+				vOrder.push_back(ItemIndex);
+			ItemCount += ItemType.m_Num;
+		}
+	}
+	dbg_assert(vOrder.size() == m_vItems.size(), "Item order count mismatch");
 
 	// Calculate total size of items
 	int64_t ItemSize = 0;
@@ -1251,7 +1481,7 @@ void CDataFileWriter::Finish()
 	}
 
 	// Calculate complete file size
-	const int64_t TypesSize = m_ItemTypes.size() * sizeof(CDatafileItemType);
+	const int64_t TypesSize = vTypes.size() * sizeof(CDatafileItemType);
 	const int64_t HeaderSize = sizeof(CDatafileHeader);
 	const int64_t OffsetSize = (m_vItems.size() + m_vDatas.size() * 2) * sizeof(int); // ItemOffsets, DataOffsets, DataUncompressedSizes
 	const int64_t SwapSize = HeaderSize + TypesSize + OffsetSize + ItemSize;
@@ -1270,43 +1500,35 @@ void CDataFileWriter::Finish()
 		Header.m_Version = 4;
 		Header.m_Size = FileSize - Header.SizeOffset();
 		Header.m_Swaplen = SwapSize - Header.SizeOffset();
-		Header.m_NumItemTypes = m_ItemTypes.size();
+		Header.m_NumItemTypes = vTypes.size();
 		Header.m_NumItems = m_vItems.size();
 		Header.m_NumRawData = m_vDatas.size();
 		Header.m_ItemSize = ItemSize;
 		Header.m_DataSize = DataSize;
 
 		SwapEndianInPlace(&Header);
-		io_write(m_File, &Header, sizeof(Header));
+		Output.Write(&Header, sizeof(Header));
 	}
 
 	// Write item types
-	int ItemCount = 0;
-	for(const auto &[Type, ItemType] : m_ItemTypes)
+	for(const CTypeEntry &Type : vTypes)
 	{
-		dbg_assert(ItemType.m_Num > 0, "Invalid ItemType.m_Num: %d", ItemType.m_Num);
-
 		CDatafileItemType Info;
-		Info.m_Type = Type;
-		Info.m_Start = ItemCount;
-		Info.m_Num = ItemType.m_Num;
+		Info.m_Type = Type.m_Type;
+		Info.m_Start = Type.m_Start;
+		Info.m_Num = Type.m_Num;
 
 		SwapEndianInPlace(&Info);
-		io_write(m_File, &Info, sizeof(Info));
-		ItemCount += ItemType.m_Num;
+		Output.Write(&Info, sizeof(Info));
 	}
 
-	// Write item offsets sorted by type
+	// Write item offsets in item order
 	int ItemOffset = 0;
-	for(const auto &[Type, ItemType] : m_ItemTypes)
+	for(int ItemIndex : vOrder)
 	{
-		// Write all items offsets of this type
-		for(int ItemIndex = ItemType.m_First; ItemIndex != -1; ItemIndex = m_vItems[ItemIndex].m_Next)
-		{
-			const int ItemOffsetWrite = SwapEndianInt(ItemOffset);
-			io_write(m_File, &ItemOffsetWrite, sizeof(ItemOffsetWrite));
-			ItemOffset += m_vItems[ItemIndex].m_Size + sizeof(CDatafileItem);
-		}
+		const int ItemOffsetWrite = SwapEndianInt(ItemOffset);
+		Output.Write(&ItemOffsetWrite, sizeof(ItemOffsetWrite));
+		ItemOffset += m_vItems[ItemIndex].m_Size + sizeof(CDatafileItem);
 	}
 
 	// Write data offsets
@@ -1314,7 +1536,7 @@ void CDataFileWriter::Finish()
 	for(const CDataInfo &DataInfo : m_vDatas)
 	{
 		const int DataOffsetWrite = SwapEndianInt(DataOffset);
-		io_write(m_File, &DataOffsetWrite, sizeof(DataOffsetWrite));
+		Output.Write(&DataOffsetWrite, sizeof(DataOffsetWrite));
 		DataOffset += DataInfo.m_CompressedSize;
 	}
 
@@ -1322,40 +1544,80 @@ void CDataFileWriter::Finish()
 	for(const CDataInfo &DataInfo : m_vDatas)
 	{
 		const int UncompressedSizeWrite = SwapEndianInt(DataInfo.m_UncompressedSize);
-		io_write(m_File, &UncompressedSizeWrite, sizeof(UncompressedSizeWrite));
+		Output.Write(&UncompressedSizeWrite, sizeof(UncompressedSizeWrite));
 	}
 
-	// Write items sorted by type
-	for(const auto &[Type, ItemType] : m_ItemTypes)
+	// Write items in item order
+	for(int ItemIndex : vOrder)
 	{
-		// Write all items of this type
-		for(int ItemIndex = ItemType.m_First; ItemIndex != -1; ItemIndex = m_vItems[ItemIndex].m_Next)
+		CDatafileItem Item;
+		Item.m_TypeAndId = ((unsigned)m_vItems[ItemIndex].m_Type << 16u) | (unsigned)m_vItems[ItemIndex].m_Id;
+		Item.m_Size = m_vItems[ItemIndex].m_Size;
+
+		SwapEndianInPlace(&Item);
+		Output.Write(&Item, sizeof(Item));
+
+		if(m_vItems[ItemIndex].m_pData != nullptr)
 		{
-			CDatafileItem Item;
-			Item.m_TypeAndId = ((unsigned)Type << 16u) | (unsigned)m_vItems[ItemIndex].m_Id;
-			Item.m_Size = m_vItems[ItemIndex].m_Size;
-
-			SwapEndianInPlace(&Item);
-			io_write(m_File, &Item, sizeof(Item));
-
-			if(m_vItems[ItemIndex].m_pData != nullptr)
-			{
-				SwapEndianInPlace(m_vItems[ItemIndex].m_pData, m_vItems[ItemIndex].m_Size);
-				io_write(m_File, m_vItems[ItemIndex].m_pData, m_vItems[ItemIndex].m_Size);
-				free(m_vItems[ItemIndex].m_pData);
-				m_vItems[ItemIndex].m_pData = nullptr;
-			}
+			SwapEndianInPlace(m_vItems[ItemIndex].m_pData, m_vItems[ItemIndex].m_Size);
+			Output.Write(m_vItems[ItemIndex].m_pData, m_vItems[ItemIndex].m_Size);
+			free(m_vItems[ItemIndex].m_pData);
+			m_vItems[ItemIndex].m_pData = nullptr;
 		}
 	}
 
 	// Write data
 	for(CDataInfo &DataInfo : m_vDatas)
 	{
-		io_write(m_File, DataInfo.m_pCompressedData, DataInfo.m_CompressedSize);
+		Output.Write(DataInfo.m_pCompressedData, DataInfo.m_CompressedSize);
 		free(DataInfo.m_pCompressedData);
 		DataInfo.m_pCompressedData = nullptr;
 	}
+	return true;
+}
+
+void CDataFileWriter::Finish()
+{
+	dbg_assert((bool)m_File, "File not open");
+
+	CDatafileWriterFileOutput Output(m_File);
+	if(!FinishInternal(Output))
+		log_error("datafile", "failed to finish datafile");
 
 	io_close(m_File);
 	m_File = nullptr;
+}
+
+void *CDataFileWriter::FinishToMemory(size_t *pSize)
+{
+	dbg_assert(m_File == nullptr, "File already open");
+	dbg_assert(pSize != nullptr, "Size pointer missing");
+	*pSize = 0;
+
+	try
+	{
+		CDatafileWriterMemoryOutput Output;
+		if(!FinishInternal(Output))
+			return nullptr;
+
+		if(Output.m_vData.empty() || Output.m_vData.size() > (size_t)std::numeric_limits<int>::max())
+		{
+			log_error("datafile", "invalid finished datafile size. size=%" PRIzu, Output.m_vData.size());
+			return nullptr;
+		}
+		void *pData = malloc(Output.m_vData.size());
+		if(pData == nullptr)
+		{
+			log_error("datafile", "out of memory. could not allocate finished datafile. size=%" PRIzu, Output.m_vData.size());
+			return nullptr;
+		}
+		mem_copy(pData, Output.m_vData.data(), Output.m_vData.size());
+		*pSize = Output.m_vData.size();
+		return pData;
+	}
+	catch(const std::exception &Exception)
+	{
+		log_error("datafile", "failed to finish datafile: %s", Exception.what());
+		return nullptr;
+	}
 }

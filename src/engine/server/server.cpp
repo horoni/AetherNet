@@ -10,6 +10,7 @@
 #include "webhook_format.h"
 
 #include <game/server/foxnet/integration/antibob.h>
+#include <game/server/foxnet/map_flip.h>
 
 #include <base/bytes.h>
 #include <base/fs.h>
@@ -534,11 +535,18 @@ CServer::CServer()
 	{
 		m_apCurrentMapData[i] = nullptr;
 		m_aCurrentMapSize[i] = 0;
+		m_apBaseMapData[i] = nullptr;
+		m_aBaseMapSize[i] = 0;
 	}
 
 	m_MapReload = false;
 	m_SameMapReload = false;
 	m_ReloadedWhenEmpty = false;
+	m_FlipX = false;
+	m_FlipY = false;
+	m_FlipPending = false;
+	m_FlipPendingX = false;
+	m_FlipPendingY = false;
 	m_aMapDownloadUrl[0] = '\0';
 
 	m_RconClientId = IServer::RCON_CID_SERV;
@@ -566,6 +574,10 @@ CServer::~CServer()
 	for(auto &pCurrentMapData : m_apCurrentMapData)
 	{
 		free(pCurrentMapData);
+	}
+	for(auto &pBaseMapData : m_apBaseMapData)
+	{
+		free(pBaseMapData);
 	}
 
 	if(m_RunServer != UNINITIALIZED)
@@ -3662,6 +3674,43 @@ void CServer::PumpNetwork()
 	m_Econ.Update();
 }
 
+static unsigned char *CopyMapBuffer(const unsigned char *pData, unsigned int Size)
+{
+	if(pData == nullptr || Size == 0)
+		return nullptr;
+	unsigned char *pCopy = (unsigned char *)malloc(Size);
+	if(pCopy == nullptr)
+		return nullptr;
+	mem_copy(pCopy, pData, Size);
+	return pCopy;
+}
+
+static bool BuildMapBuffer(const unsigned char *pBase, unsigned int BaseSize, bool FlipX, bool FlipY, unsigned char **ppOut, unsigned int *pOutSize)
+{
+	*ppOut = nullptr;
+	*pOutSize = 0;
+	if(pBase == nullptr || BaseSize == 0)
+		return false;
+	if(!FlipX && !FlipY)
+	{
+		*ppOut = CopyMapBuffer(pBase, BaseSize);
+		if(*ppOut == nullptr)
+			return false;
+		*pOutSize = BaseSize;
+		return true;
+	}
+	void *pOut = nullptr;
+	size_t OutSize = 0;
+	if(!FoxNetFlipMapData(pBase, BaseSize, FlipX, FlipY, &pOut, &OutSize) || pOut == nullptr || OutSize == 0 || OutSize > (size_t)std::numeric_limits<unsigned int>::max())
+	{
+		free(pOut);
+		return false;
+	}
+	*ppOut = (unsigned char *)pOut;
+	*pOutSize = (unsigned int)OutSize;
+	return true;
+}
+
 void CServer::ChangeMap(const char *pMap)
 {
 	str_copy(Config()->m_SvMap, pMap);
@@ -3673,24 +3722,220 @@ void CServer::ReloadMap()
 	m_SameMapReload = true;
 }
 
+void CServer::FlipMap(bool FlipX, bool FlipY)
+{
+	const bool CurX = m_FlipPending ? m_FlipPendingX : m_FlipX;
+	const bool CurY = m_FlipPending ? m_FlipPendingY : m_FlipY;
+	m_FlipPendingX = FlipX ? !CurX : CurX;
+	m_FlipPendingY = FlipY ? !CurY : CurY;
+	m_FlipPending = true;
+	m_SameMapReload = true;
+}
+
 int CServer::LoadMap(const char *pMapName)
 {
+	const bool SameMap = GameServer()->Map() != nullptr && GameServer()->Map()->IsLoaded() &&
+			     str_comp(pMapName, GameServer()->Map()->FullName()) == 0;
+	const bool FlipPending = m_FlipPending;
+	const bool DesiredFlipX = FlipPending ? m_FlipPendingX : m_FlipX;
+	const bool DesiredFlipY = FlipPending ? m_FlipPendingY : m_FlipY;
+	const bool FlipPath = SameMap && (m_FlipPending || m_FlipX || m_FlipY);
 	m_MapReload = false;
 	m_SameMapReload = false;
+
+	auto UpdateDownloadUrl = [&](const char *pName, bool Flipped, const char *pSha256) {
+		if(Flipped || !Config()->m_SvMapsBaseUrl[0])
+		{
+			m_aMapDownloadUrl[0] = '\0';
+			return;
+		}
+		char aUrlPath[IO_MAX_PATH_LENGTH];
+		char aEscaped[256];
+		str_format(aUrlPath, sizeof(aUrlPath), "%s_%s.map", pName, pSha256);
+		EscapeUrl(aEscaped, aUrlPath);
+		str_format(m_aMapDownloadUrl, sizeof(m_aMapDownloadUrl), "%s%s", Config()->m_SvMapsBaseUrl, aEscaped);
+	};
+	auto FinishLoad = [&]() {
+		GameServer()->UpdateDefaultMapData(
+			m_apCurrentMapData[MAP_TYPE_SIX], m_aCurrentMapSize[MAP_TYPE_SIX],
+			m_apCurrentMapData[MAP_TYPE_SIXUP], m_aCurrentMapSize[MAP_TYPE_SIXUP]);
+		for(int i = 0; i < MAX_CLIENTS; i++)
+			m_aPrevStates[i] = m_aClients[i].m_State;
+	};
+
+	if(FlipPath)
+	{
+		if(m_apBaseMapData[MAP_TYPE_SIX] == nullptr || m_aBaseMapSize[MAP_TYPE_SIX] == 0)
+		{
+			m_FlipPending = false;
+			log_error("server", "cannot flip map '%s': original map data is not in memory", pMapName);
+			return 0;
+		}
+
+		unsigned char *pNewSix = nullptr;
+		unsigned int NewSixSize = 0;
+		if(!BuildMapBuffer(m_apBaseMapData[MAP_TYPE_SIX], m_aBaseMapSize[MAP_TYPE_SIX], DesiredFlipX, DesiredFlipY, &pNewSix, &NewSixSize))
+		{
+			m_FlipPending = false;
+			log_error("server", "failed to flip map '%s'", pMapName);
+			return 0;
+		}
+
+		unsigned char *pNewSixup = nullptr;
+		unsigned int NewSixupSize = 0;
+		bool DisableSixup = false;
+		if(Config()->m_SvSixup)
+		{
+			if(m_apBaseMapData[MAP_TYPE_SIXUP] != nullptr && m_aBaseMapSize[MAP_TYPE_SIXUP] > 0)
+			{
+				if(!BuildMapBuffer(m_apBaseMapData[MAP_TYPE_SIXUP], m_aBaseMapSize[MAP_TYPE_SIXUP], DesiredFlipX, DesiredFlipY, &pNewSixup, &NewSixupSize))
+				{
+					free(pNewSix);
+					m_FlipPending = false;
+					log_error("server", "failed to flip 0.7 map '%s'", pMapName);
+					return 0;
+				}
+			}
+			else
+			{
+				DisableSixup = true;
+			}
+		}
+
+		if(!GameServer()->Map()->LoadFromMemory(pMapName, pMapName, pNewSix, NewSixSize))
+		{
+			free(pNewSix);
+			free(pNewSixup);
+			m_FlipPending = false;
+			log_error("server", "failed to load flipped map '%s'", pMapName);
+			return 0;
+		}
+
+		m_IdPool.TimeoutIds();
+
+		free(m_apCurrentMapData[MAP_TYPE_SIX]);
+		m_apCurrentMapData[MAP_TYPE_SIX] = pNewSix;
+		m_aCurrentMapSize[MAP_TYPE_SIX] = NewSixSize;
+		m_aCurrentMapSha256[MAP_TYPE_SIX] = sha256(pNewSix, NewSixSize);
+		m_aCurrentMapCrc[MAP_TYPE_SIX] = crc32(0, pNewSix, NewSixSize);
+
+		char aSha256[SHA256_MAXSTRSIZE];
+		sha256_str(m_aCurrentMapSha256[MAP_TYPE_SIX], aSha256, sizeof(aSha256));
+		char aBufMsg[256];
+		str_format(aBufMsg, sizeof(aBufMsg), "%s (flipped %s%s) sha256 is %s", pMapName,
+			DesiredFlipX ? "x" : "", DesiredFlipY ? "y" : "", aSha256);
+		Console()->Print(IConsole::OUTPUT_LEVEL_ADDINFO, "server", aBufMsg);
+
+		if(Config()->m_SvSixup && !DisableSixup)
+		{
+			free(m_apCurrentMapData[MAP_TYPE_SIXUP]);
+			m_apCurrentMapData[MAP_TYPE_SIXUP] = pNewSixup;
+			m_aCurrentMapSize[MAP_TYPE_SIXUP] = NewSixupSize;
+			m_aCurrentMapSha256[MAP_TYPE_SIXUP] = sha256(pNewSixup, NewSixupSize);
+			m_aCurrentMapCrc[MAP_TYPE_SIXUP] = crc32(0, pNewSixup, NewSixupSize);
+			pNewSixup = nullptr;
+			char aSixupSha256[SHA256_MAXSTRSIZE];
+			sha256_str(m_aCurrentMapSha256[MAP_TYPE_SIXUP], aSixupSha256, sizeof(aSixupSha256));
+			str_format(aBufMsg, sizeof(aBufMsg), "maps7/%s.map sha256 is %s", pMapName, aSixupSha256);
+			Console()->Print(IConsole::OUTPUT_LEVEL_ADDINFO, "sixup", aBufMsg);
+		}
+		if(DisableSixup)
+		{
+			char aSixPath[IO_MAX_PATH_LENGTH];
+			str_format(aSixPath, sizeof(aSixPath), "maps7/%s.map", pMapName);
+			Config()->m_SvSixup = 0;
+			if(m_pRegister)
+				m_pRegister->OnConfigChange();
+			log_error("sixup", "couldn't load map %s", aSixPath);
+			log_info("sixup", "disabling 0.7 compatibility");
+		}
+		free(pNewSixup);
+		if(!Config()->m_SvSixup)
+		{
+			free(m_apCurrentMapData[MAP_TYPE_SIXUP]);
+			m_apCurrentMapData[MAP_TYPE_SIXUP] = nullptr;
+			m_aCurrentMapSize[MAP_TYPE_SIXUP] = 0;
+			mem_zero(&m_aCurrentMapSha256[MAP_TYPE_SIXUP], sizeof(m_aCurrentMapSha256[MAP_TYPE_SIXUP]));
+			m_aCurrentMapCrc[MAP_TYPE_SIXUP] = 0;
+		}
+
+		UpdateDownloadUrl(pMapName, DesiredFlipX || DesiredFlipY, aSha256);
+
+		m_FlipX = DesiredFlipX;
+		m_FlipY = DesiredFlipY;
+		m_FlipPending = false;
+		m_FlipPendingX = DesiredFlipX;
+		m_FlipPendingY = DesiredFlipY;
+		FinishLoad();
+		return 1;
+	}
 
 	char aBuf[IO_MAX_PATH_LENGTH];
 	str_format(aBuf, sizeof(aBuf), "maps/%s.map", pMapName);
 	if(!str_valid_filename(fs_filename(aBuf)))
 	{
 		log_error("server", "The name '%s' cannot be used for maps because not all platforms support it", aBuf);
+		m_FlipPending = false;
 		return 0;
 	}
 	if(!GameServer()->OnMapChange(aBuf, sizeof(aBuf)))
 	{
+		m_FlipPending = false;
 		return 0;
 	}
+
+	unsigned char *pBaseSix = nullptr;
+	unsigned int BaseSixSize = 0;
+	if(!Storage()->ReadFile(aBuf, IStorage::TYPE_ALL, (void **)&pBaseSix, &BaseSixSize) || pBaseSix == nullptr || BaseSixSize == 0)
+	{
+		free(pBaseSix);
+		m_FlipPending = false;
+		log_error("server", "failed to read map '%s' into memory", aBuf);
+		return 0;
+	}
+	unsigned char *pCurrentSix = CopyMapBuffer(pBaseSix, BaseSixSize);
+	if(pCurrentSix == nullptr)
+	{
+		free(pBaseSix);
+		m_FlipPending = false;
+		return 0;
+	}
+
+	char aSixupPath[IO_MAX_PATH_LENGTH];
+	str_format(aSixupPath, sizeof(aSixupPath), "maps7/%s.map", pMapName);
+	unsigned char *pBaseSixup = nullptr;
+	unsigned int BaseSixupSize = 0;
+	unsigned char *pCurrentSixup = nullptr;
+	bool SixupLoaded = false;
+	if(Config()->m_SvSixup)
+	{
+		if(Storage()->ReadFile(aSixupPath, IStorage::TYPE_ALL, (void **)&pBaseSixup, &BaseSixupSize) && pBaseSixup != nullptr && BaseSixupSize > 0)
+		{
+			pCurrentSixup = CopyMapBuffer(pBaseSixup, BaseSixupSize);
+			if(pCurrentSixup != nullptr)
+				SixupLoaded = true;
+			else
+			{
+				free(pBaseSixup);
+				pBaseSixup = nullptr;
+				BaseSixupSize = 0;
+			}
+		}
+		else
+		{
+			free(pBaseSixup);
+			pBaseSixup = nullptr;
+			BaseSixupSize = 0;
+		}
+	}
+
 	if(!GameServer()->Map()->Load(pMapName, Storage(), aBuf, IStorage::TYPE_ALL))
 	{
+		free(pBaseSix);
+		free(pCurrentSix);
+		free(pBaseSixup);
+		free(pCurrentSixup);
+		m_FlipPending = false;
 		return 0;
 	}
 
@@ -3706,62 +3951,65 @@ int CServer::LoadMap(const char *pMapName)
 	str_format(aBufMsg, sizeof(aBufMsg), "%s sha256 is %s", aBuf, aSha256);
 	Console()->Print(IConsole::OUTPUT_LEVEL_ADDINFO, "server", aBufMsg);
 
-	// load complete map into memory for download
-	{
-		free(m_apCurrentMapData[MAP_TYPE_SIX]);
-		void *pData;
-		Storage()->ReadFile(aBuf, IStorage::TYPE_ALL, &pData, &m_aCurrentMapSize[MAP_TYPE_SIX]);
-		m_apCurrentMapData[MAP_TYPE_SIX] = (unsigned char *)pData;
-	}
+	free(m_apCurrentMapData[MAP_TYPE_SIX]);
+	free(m_apBaseMapData[MAP_TYPE_SIX]);
+	m_apBaseMapData[MAP_TYPE_SIX] = pBaseSix;
+	m_aBaseMapSize[MAP_TYPE_SIX] = BaseSixSize;
+	m_apCurrentMapData[MAP_TYPE_SIX] = pCurrentSix;
+	m_aCurrentMapSize[MAP_TYPE_SIX] = BaseSixSize;
 
-	if(Config()->m_SvMapsBaseUrl[0])
-	{
-		char aEscaped[256];
-		str_format(aBuf, sizeof(aBuf), "%s_%s.map", pMapName, aSha256);
-		EscapeUrl(aEscaped, aBuf);
-		str_format(m_aMapDownloadUrl, sizeof(m_aMapDownloadUrl), "%s%s", Config()->m_SvMapsBaseUrl, aEscaped);
-	}
-	else
-	{
-		m_aMapDownloadUrl[0] = '\0';
-	}
+	UpdateDownloadUrl(pMapName, false, aSha256);
 
 	// load sixup version of the map
 	if(Config()->m_SvSixup)
 	{
-		str_format(aBuf, sizeof(aBuf), "maps7/%s.map", pMapName);
-		void *pData;
-		if(!Storage()->ReadFile(aBuf, IStorage::TYPE_ALL, &pData, &m_aCurrentMapSize[MAP_TYPE_SIXUP]))
+		if(!SixupLoaded)
 		{
 			Config()->m_SvSixup = 0;
 			if(m_pRegister)
-			{
 				m_pRegister->OnConfigChange();
-			}
-			log_error("sixup", "couldn't load map %s", aBuf);
+			log_error("sixup", "couldn't load map %s", aSixupPath);
 			log_info("sixup", "disabling 0.7 compatibility");
 		}
 		else
 		{
 			free(m_apCurrentMapData[MAP_TYPE_SIXUP]);
-			m_apCurrentMapData[MAP_TYPE_SIXUP] = (unsigned char *)pData;
+			free(m_apBaseMapData[MAP_TYPE_SIXUP]);
+			m_apBaseMapData[MAP_TYPE_SIXUP] = pBaseSixup;
+			m_aBaseMapSize[MAP_TYPE_SIXUP] = BaseSixupSize;
+			m_apCurrentMapData[MAP_TYPE_SIXUP] = pCurrentSixup;
+			m_aCurrentMapSize[MAP_TYPE_SIXUP] = BaseSixupSize;
+			pBaseSixup = nullptr;
+			pCurrentSixup = nullptr;
 
 			m_aCurrentMapSha256[MAP_TYPE_SIXUP] = sha256(m_apCurrentMapData[MAP_TYPE_SIXUP], m_aCurrentMapSize[MAP_TYPE_SIXUP]);
 			m_aCurrentMapCrc[MAP_TYPE_SIXUP] = crc32(0, m_apCurrentMapData[MAP_TYPE_SIXUP], m_aCurrentMapSize[MAP_TYPE_SIXUP]);
-			sha256_str(m_aCurrentMapSha256[MAP_TYPE_SIXUP], aSha256, sizeof(aSha256));
-			str_format(aBufMsg, sizeof(aBufMsg), "%s sha256 is %s", aBuf, aSha256);
+			char aSixupSha256[SHA256_MAXSTRSIZE];
+			sha256_str(m_aCurrentMapSha256[MAP_TYPE_SIXUP], aSixupSha256, sizeof(aSixupSha256));
+			str_format(aBufMsg, sizeof(aBufMsg), "%s sha256 is %s", aSixupPath, aSixupSha256);
 			Console()->Print(IConsole::OUTPUT_LEVEL_ADDINFO, "sixup", aBufMsg);
 		}
 	}
+	free(pBaseSixup);
+	free(pCurrentSixup);
 	if(!Config()->m_SvSixup)
 	{
 		free(m_apCurrentMapData[MAP_TYPE_SIXUP]);
+		free(m_apBaseMapData[MAP_TYPE_SIXUP]);
 		m_apCurrentMapData[MAP_TYPE_SIXUP] = nullptr;
+		m_apBaseMapData[MAP_TYPE_SIXUP] = nullptr;
+		m_aCurrentMapSize[MAP_TYPE_SIXUP] = 0;
+		m_aBaseMapSize[MAP_TYPE_SIXUP] = 0;
+		mem_zero(&m_aCurrentMapSha256[MAP_TYPE_SIXUP], sizeof(m_aCurrentMapSha256[MAP_TYPE_SIXUP]));
+		m_aCurrentMapCrc[MAP_TYPE_SIXUP] = 0;
 	}
 
-	for(int i = 0; i < MAX_CLIENTS; i++)
-		m_aPrevStates[i] = m_aClients[i].m_State;
-
+	m_FlipX = false;
+	m_FlipY = false;
+	m_FlipPending = false;
+	m_FlipPendingX = false;
+	m_FlipPendingY = false;
+	FinishLoad();
 	return 1;
 }
 
@@ -5977,13 +6225,14 @@ bool CServer::SendMapByName(int ClientId, const char *pMapName, bool VisualOnly)
 
 	// The map the server itself runs on is already in memory, including the settings that were
 	// written into it while loading. Its file might not even exist anymore, so never read it again.
-	const bool IsCurrentMap = !Sixup && m_apCurrentMapData[MAP_TYPE_SIX] != nullptr &&
+	const int CurrentMapType = Sixup ? MAP_TYPE_SIXUP : MAP_TYPE_SIX;
+	const bool IsCurrentMap = m_apCurrentMapData[CurrentMapType] != nullptr &&
 				  str_comp(pMapName, GameServer()->Map()->BaseName()) == 0;
 	if(IsCurrentMap)
 	{
-		Size = m_aCurrentMapSize[MAP_TYPE_SIX];
-		Sha = m_aCurrentMapSha256[MAP_TYPE_SIX];
-		Crc = m_aCurrentMapCrc[MAP_TYPE_SIX];
+		Size = m_aCurrentMapSize[CurrentMapType];
+		Sha = m_aCurrentMapSha256[CurrentMapType];
+		Crc = m_aCurrentMapCrc[CurrentMapType];
 
 		// No override, SendMapData falls back to the current map
 		FreeClientOverrideMap(m_aClients[ClientId]);

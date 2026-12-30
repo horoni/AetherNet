@@ -37,6 +37,7 @@ public:
 
 	[[nodiscard]] virtual bool Load(const char *pFullName, IStorage *pStorage, const char *pPath, int StorageType) = 0;
 	[[nodiscard]] virtual bool Load(IStorage *pStorage, const char *pPath, int StorageType) = 0;
+	[[nodiscard]] virtual bool LoadFromMemory(const char *pFullName, const char *pPath, const void *pData, size_t Size) = 0;
 	virtual void Unload() = 0;
 	virtual bool IsLoaded() const = 0;
 	virtual IOHANDLE File() const = 0;

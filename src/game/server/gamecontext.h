@@ -504,6 +504,7 @@ public:
 	void RegisterChatCommands();
 	[[nodiscard]] bool OnMapChange(char *pNewMapName, int MapNameSize) override;
 	bool MapData(const char *pMapName, bool Sixup, const unsigned char **ppData, unsigned int *pSize, SHA256_DIGEST *pSha256, unsigned *pCrc) override;
+	void UpdateDefaultMapData(const unsigned char *pSixData, unsigned int SixSize, const unsigned char *pSixupData, unsigned int SixupSize) override;
 	void OnShutdown(void *pPersistentData) override;
 
 	void OnTick() override;
@@ -1005,6 +1006,8 @@ private:
 	static void ConToggleItem(IConsole::IResult *pResult, void *pUserData);
 
 	static void ConToggleMapVoteLock(IConsole::IResult *pResult, void *pUserData);
+	static void ConFlipMapX(IConsole::IResult *pResult, void *pUserData);
+	static void ConFlipMapY(IConsole::IResult *pResult, void *pUserData);
 
 	static void ConInsertMapEntry(IConsole::IResult *pResult, void *pUserData);
 	static void ConUpdateMapEntrySize(IConsole::IResult *pResult, void *pUserData);

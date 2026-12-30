@@ -38,6 +38,7 @@ public:
 
 	[[nodiscard]] bool Load(const char *pFullName, IStorage *pStorage, const char *pPath, int StorageType) override;
 	[[nodiscard]] bool Load(IStorage *pStorage, const char *pPath, int StorageType) override;
+	[[nodiscard]] bool LoadFromMemory(const char *pFullName, const char *pPath, const void *pData, size_t Size) override;
 	void Unload() override;
 	bool IsLoaded() const override;
 	IOHANDLE File() const override;
@@ -50,6 +51,7 @@ public:
 	int Size() const override;
 
 private:
+	bool LoadInternal(CDataFileReader &NewDataFile);
 	static bool ValidateMapVersion(CDataFileReader &NewDataFile);
 	static bool ExtractTiles(class CTile *pDest, size_t DestSize, const class CTile *pSrc, size_t SrcSize);
 	bool UpgradeAndValidateTilesLayerItem(CDataFileReader &NewDataFile, int GroupIndex, int LayerIndex,

@@ -341,6 +341,13 @@ public:
 	bool m_MapReload;
 	bool m_SameMapReload;
 	bool m_ReloadedWhenEmpty;
+	// <FoxNet map flip
+	bool m_FlipX;
+	bool m_FlipY;
+	bool m_FlipPending;
+	bool m_FlipPendingX;
+	bool m_FlipPendingY;
+	// FoxNet>
 
 	// client id of the user currently executing a rcon command
 	// can also be -1 (RCON_CID_SERV) or -2 (RCON_CID_VOTE)
@@ -368,6 +375,10 @@ public:
 	unsigned int m_aCurrentMapCrc[NUM_MAP_TYPES];
 	unsigned char *m_apCurrentMapData[NUM_MAP_TYPES];
 	unsigned int m_aCurrentMapSize[NUM_MAP_TYPES];
+	// <FoxNet map flip
+	unsigned char *m_apBaseMapData[NUM_MAP_TYPES];
+	unsigned int m_aBaseMapSize[NUM_MAP_TYPES];
+	// FoxNet>
 	char m_aMapDownloadUrl[256];
 
 	CDemoRecorder m_aDemoRecorder[NUM_RECORDERS];
@@ -535,6 +546,7 @@ public:
 
 	void ChangeMap(const char *pMap) override;
 	void ReloadMap() override;
+	void FlipMap(bool FlipX, bool FlipY) override;
 	int LoadMap(const char *pMapName);
 	void WritePortFile();
 

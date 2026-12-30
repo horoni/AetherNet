@@ -1043,6 +1043,18 @@ void CGameContext::ConToggleMapVoteLock(IConsole::IResult *pResult, void *pUserD
 	}
 }
 
+void CGameContext::ConFlipMapX(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	pSelf->Server()->FlipMap(true, false);
+}
+
+void CGameContext::ConFlipMapY(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	pSelf->Server()->FlipMap(false, true);
+}
+
 void CGameContext::ConInsertMapEntry(IConsole::IResult *pResult, void *pUserData)
 {
 	CGameContext *pSelf = (CGameContext *)pUserData;
@@ -2365,6 +2377,9 @@ void CGameContext::RegisterFoxNetCommands()
 	Console()->Register("spazzing", "?v[id]", CFGFLAG_SERVER, ConSetSpazzing, this, "Makes players (id) spazzing");
 
 	Console()->Register("map_vote_lock", "", CFGFLAG_SERVER, ConToggleMapVoteLock, this, "Toggle Map Vote Locking");
+
+	Console()->Register("flip_map_x", "", CFGFLAG_SERVER | CFGFLAG_STORE, ConFlipMapX, this, "Flip the current map horizontally");
+	Console()->Register("flip_map_y", "", CFGFLAG_SERVER | CFGFLAG_STORE, ConFlipMapY, this, "Flip the current map vertically");
 
 	// Cosmetics
 	Console()->Register("c_lovely", "?v[id]", CFGFLAG_SERVER, ConLovely, this, "Makes a player (id) Lovely");

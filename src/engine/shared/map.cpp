@@ -93,7 +93,29 @@ bool CMap::Load(const char *pFullName, IStorage *pStorage, const char *pPath, in
 	CDataFileReader NewDataFile;
 	if(!NewDataFile.Open(pFullName, pStorage, pPath, StorageType))
 		return false;
+	if(!LoadInternal(NewDataFile))
+	{
+		NewDataFile.Close();
+		return false;
+	}
+	return true;
+}
 
+bool CMap::LoadFromMemory(const char *pFullName, const char *pPath, const void *pData, size_t Size)
+{
+	CDataFileReader NewDataFile;
+	if(!NewDataFile.OpenFromMemory(pFullName, pPath, pData, Size))
+		return false;
+	if(!LoadInternal(NewDataFile))
+	{
+		NewDataFile.Close();
+		return false;
+	}
+	return true;
+}
+
+bool CMap::LoadInternal(CDataFileReader &NewDataFile)
+{
 	if(!ValidateMapVersion(NewDataFile))
 	{
 		NewDataFile.Close();
